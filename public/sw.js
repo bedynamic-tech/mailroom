@@ -74,11 +74,11 @@ async function cacheFirstAsset(request) {
 }
 
 self.addEventListener("push", (event) => {
-  if (!event.data) return;
-
-  let payload;
+  // Always show something: iOS and Safari cancel the subscription of a site
+  // whose push arrives without a visible notification.
+  let payload = { title: "New email", body: "A new conversation arrived." };
   try {
-    payload = event.data.json();
+    if (event.data) payload = event.data.json();
   } catch {
     payload = { title: "New email", body: "A new conversation arrived." };
   }

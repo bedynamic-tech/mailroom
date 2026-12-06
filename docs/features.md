@@ -209,7 +209,12 @@ A detailed tour of everything Mailroom + does. For a quick overview, see the [RE
   by default. Browser push works in Chrome, Edge, Firefox and Safari. On
   iPhone and iPad, add Mailroom + to the Home Screen and turn notifications
   on from the app opened there. **Send test** under Browser notifications
-  pushes a test notification and says whether it was sent.
+  pushes a test notification and says whether this device got it, is no
+  longer registered, or was refused by its push service (with the reason).
+  If a browser loses its subscription while notifications are still allowed
+  (iOS can do this), the app makes a new one by itself when it opens or comes
+  back to the front, and Send test does the same. The last delivery result for
+  each browser is kept in `push_subscriptions` for troubleshooting.
 - **Private by default.** Everything runs in your own account, with Cloudflare
   Access protecting the web app.
 

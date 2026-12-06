@@ -79,9 +79,15 @@ export function NotificationSettings(props: {
   const sendTest = useMutation({
     mutationFn: async () => {
       // Make sure this browser is on the server's list before testing it.
-      const subscription = await currentBrowserPushSubscription();
+      let subscription = await currentBrowserPushSubscription();
+      // Notifications are on but this browser lost its subscription (iOS can
+      // drop it): make a new one, which needs no prompt once allowed.
+      if (!subscription && Notification.permission === "granted" && settings.data?.vapid_public_key) {
+        subscription = await createBrowserPushSubscription(settings.data.vapid_public_key);
+        await queryClient.invalidateQueries({ queryKey: ["browser-push-state"] });
+      }
       if (subscription) await syncBrowserNotifications(subscription);
-      return testBrowserNotifications();
+      return testBrowserNotifications(subscription?.endpoint ?? null);
     },
   });
 
@@ -176,9 +182,7 @@ export function NotificationSettings(props: {
                     }`}
                     role="status"
                   >
-                    {browserTestSucceeded(sendTest.data)
-                      ? "Test notification sent."
-                      : "Test notification failed."}
+                    {browserTestMessage(sendTest.data)}
                   </p>
                 )}
                 {globalEnabled && sendTest.error && (
@@ -438,7 +442,25 @@ function notificationDescription(state: {
 }
 
 function browserTestSucceeded(result: BrowserPushTestResult): boolean {
+  if (result.this_device !== "unknown") return result.this_device === "delivered";
   return result.delivered > 0 && result.failures.length === 0 && result.removed === 0;
+}
+
+function browserTestMessage(result: BrowserPushTestResult): string {
+  switch (result.this_device) {
+    case "delivered":
+      return "Test notification sent to this device.";
+    case "removed":
+      return "The push service no longer accepts this device. Turn browser notifications off and on here to register it again.";
+    case "not-registered":
+      return "This device is not registered for notifications. Tap Enable on this browser, or turn notifications off and on.";
+    case "failed":
+      return `Test notification to this device failed${
+        result.this_device_status ? ` (${result.this_device_status}${result.this_device_reason ? `: ${result.this_device_reason}` : ""})` : ""
+      }.`;
+    default:
+      return browserTestSucceeded(result) ? "Test notification sent." : "Test notification failed.";
+  }
 }
 
 function notificationErrorMessage(error: Error): string {

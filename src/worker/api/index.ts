@@ -239,13 +239,23 @@ api.post("/settings/browser-notifications/test", async (c) => {
   if (!c.env.VAPID_PUBLIC_KEY || !c.env.VAPID_PRIVATE_JWK || !c.env.VAPID_SUBJECT) {
     return c.json({ error: "Browser notifications are not configured on this server" }, 503);
   }
-  const result = await pushToSubscribedBrowsers(c.env, {
+  // The browser running the test names its own endpoint so the answer can say
+  // whether this device got it, not just whether any browser did.
+  const body = await c.req.json<{ endpoint?: unknown }>().catch(() => null);
+  const endpoint = typeof body?.endpoint === "string" ? body.endpoint : null;
+  const { outcomes, ...result } = await pushToSubscribedBrowsers(c.env, {
     title: "Test notification",
     body: "Browser notifications from Mailroom + are working.",
     tag: "mailroom-test",
     data: { url: "/inbox" },
   });
-  return c.json(result);
+  const own = endpoint ? outcomes.find((outcome) => outcome.endpoint === endpoint) : undefined;
+  return c.json({
+    ...result,
+    this_device: endpoint === null ? "unknown" : (own?.result ?? "not-registered"),
+    this_device_status: own?.status ?? null,
+    this_device_reason: own?.reason ?? null,
+  });
 });
 
 api.delete("/settings/browser-notifications", async (c) => {

@@ -129,6 +129,16 @@ export interface PushResult {
   /** Subscriptions the push service reported gone, now forgotten. */
   removed: number;
   failures: PushFailure[];
+  /** How each endpoint went, so a caller can pick out one device. */
+  outcomes: PushOutcome[];
+}
+
+export interface PushOutcome {
+  endpoint: string;
+  /** HTTP status from the push service; 0 when the request never completed. */
+  status: number;
+  result: "delivered" | "removed" | "failed";
+  reason?: string;
 }
 
 /**
@@ -136,7 +146,7 @@ export interface PushResult {
  * ones the push service reports gone. Callers check their own setting first.
  */
 export async function pushToSubscribedBrowsers(env: Env, message: PushMessage): Promise<PushResult> {
-  const result: PushResult = { subscriptions: 0, delivered: 0, removed: 0, failures: [] };
+  const result: PushResult = { subscriptions: 0, delivered: 0, removed: 0, failures: [], outcomes: [] };
   if (!env.VAPID_PUBLIC_KEY || !env.VAPID_PRIVATE_JWK || !env.VAPID_SUBJECT) return result;
   const privateJWK = env.VAPID_PRIVATE_JWK;
   const adminContact = env.VAPID_SUBJECT;
@@ -179,10 +189,16 @@ export async function pushToSubscribedBrowsers(env: Env, message: PushMessage): 
         });
         if (response.ok) {
           result.delivered += 1;
+          result.outcomes.push({ endpoint: subscription.endpoint, status: response.status, result: "delivered" });
           return;
         }
         if (response.status === 404 || response.status === 410) {
           deadEndpoints.push(subscription.endpoint);
+          result.outcomes.push({ endpoint: subscription.endpoint, status: response.status, result: "removed" });
+          console.warn("Browser notification endpoint gone, forgetting it", {
+            service: endpointOrigin(subscription.endpoint),
+            status: response.status,
+          });
           return;
         }
         const failure = {
@@ -191,6 +207,7 @@ export async function pushToSubscribedBrowsers(env: Env, message: PushMessage): 
           reason: (await response.text().catch(() => "")).trim().slice(0, 200),
         };
         result.failures.push(failure);
+        result.outcomes.push({ endpoint: subscription.endpoint, status: failure.status, result: "failed", reason: failure.reason });
         console.error("Browser notification delivery failed", failure);
       } catch (error) {
         const failure = {
@@ -199,9 +216,14 @@ export async function pushToSubscribedBrowsers(env: Env, message: PushMessage): 
           reason: error instanceof Error ? error.message : "unknown",
         };
         result.failures.push(failure);
+        result.outcomes.push({ endpoint: subscription.endpoint, status: 0, result: "failed", reason: failure.reason });
         console.error("Browser notification delivery failed", failure);
       }
     }),
+  );
+
+  await recordOutcomes(env, result.outcomes.filter((outcome) => outcome.result !== "removed")).catch((error) =>
+    console.error("Recording browser notification results failed", error),
   );
 
   if (deadEndpoints.length > 0) {
@@ -213,6 +235,21 @@ export async function pushToSubscribedBrowsers(env: Env, message: PushMessage): 
     result.removed = deadEndpoints.length;
   }
   return result;
+}
+
+async function recordOutcomes(env: Env, outcomes: PushOutcome[]): Promise<void> {
+  if (outcomes.length === 0) return;
+  await env.DB.batch(
+    outcomes.map((outcome) =>
+      env.DB.prepare(
+        `UPDATE push_subscriptions
+         SET last_push_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now'),
+             last_push_status = ?,
+             last_push_error = ?
+         WHERE endpoint = ?`,
+      ).bind(outcome.status, outcome.result === "failed" ? (outcome.reason ?? "").slice(0, 200) : null, outcome.endpoint),
+    ),
+  );
 }
 
 function endpointOrigin(endpoint: string): string {

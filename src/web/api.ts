@@ -149,10 +149,18 @@ export interface BrowserPushTestResult {
   delivered: number;
   removed: number;
   failures: { service: string; status: number; reason: string }[];
+  /** How the test went for the browser that asked for it. */
+  this_device: "delivered" | "removed" | "failed" | "not-registered" | "unknown";
+  this_device_status: number | null;
+  this_device_reason: string | null;
 }
 
-export const testBrowserNotifications = () =>
-  request<BrowserPushTestResult>("/settings/browser-notifications/test", { method: "POST" });
+export const testBrowserNotifications = (endpoint: string | null) =>
+  request<BrowserPushTestResult>("/settings/browser-notifications/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ endpoint }),
+  });
 
 export type NotificationType =
   | "browser_new_email"
