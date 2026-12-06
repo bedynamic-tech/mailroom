@@ -1,7 +1,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 import type { QueryClient } from "@tanstack/react-query";
-import { syncBrowserNotifications } from "./api";
-import { currentBrowserPushSubscription } from "./push-notifications";
+import { fetchGeneralSettings, syncBrowserNotifications } from "./api";
+import { createBrowserPushSubscription, currentBrowserPushSubscription } from "./push-notifications";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -46,6 +46,13 @@ export function startPwa(queryClient: QueryClient): void {
     .catch((error) => {
       console.warn("Service worker registration failed", error);
     });
+  // An installed iPhone app is resumed, not reloaded, so check again whenever
+  // it comes back to the front (at most every 15 minutes).
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (Date.now() - lastResync < 15 * 60 * 1000) return;
+    void resyncPushSubscription();
+  });
   // A push arrived while the app is open: refresh lists without waiting for polling.
   navigator.serviceWorker.addEventListener("message", (event) => {
     if ((event.data as { type?: string } | null)?.type !== "mailroom:new-email") return;
@@ -57,9 +64,23 @@ export function startPwa(queryClient: QueryClient): void {
 // The server can forget a subscription this browser still holds, for example
 // after notifications were turned off and on from another device. Re-sending
 // it is harmless; the server only keeps it while notifications are on.
+// The browser can also drop its own subscription while notification
+// permission stays granted (iOS does this, for example after an update), and
+// then nothing arrives with no error anywhere. When notifications are on, make
+// a new subscription; with permission already granted this shows no prompt.
+let lastResync = 0;
+
 async function resyncPushSubscription(): Promise<void> {
+  lastResync = Date.now();
   try {
-    const subscription = await currentBrowserPushSubscription();
+    let subscription = await currentBrowserPushSubscription();
+    if (!subscription && "Notification" in window && Notification.permission === "granted") {
+      const settings = await fetchGeneralSettings();
+      if (settings.browser_notifications_enabled && settings.vapid_public_key) {
+        subscription = await createBrowserPushSubscription(settings.vapid_public_key);
+        console.info("Made a new notification subscription for this browser");
+      }
+    }
     if (subscription) await syncBrowserNotifications(subscription);
   } catch (error) {
     console.warn("Could not re-register this browser for notifications", error);
