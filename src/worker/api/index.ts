@@ -11,6 +11,7 @@ import { threadContactApi } from "./thread-contact.ts";
 import { contactNamesFor, replyGreetingApi } from "./reply-greeting.ts";
 import { parseReplyRecipients } from "../../shared/reply-recipients.ts";
 import { universalSearchApi } from "./universal-search.ts";
+import { sendingApi } from "./sending.ts";
 import { MAX_RECIPIENTS_PER_MESSAGE } from "../../shared/email-limits.ts";
 import { isBlockedSenderAction } from "../../shared/blocked-senders.ts";
 import { MAX_SENDER_NAME_LENGTH, normalizeSenderName } from "../../shared/sender-name.ts";
@@ -95,6 +96,7 @@ api.route("/threads", replyRecipientsApi);
 api.route("/threads", threadContactApi);
 api.route("/settings/reply-greeting", replyGreetingApi);
 api.route("/search/all", universalSearchApi);
+api.route("/settings/sending", sendingApi);
 
 api.get("/settings/general", async (c) => {
   const [settings, subscriptions] = await Promise.all([

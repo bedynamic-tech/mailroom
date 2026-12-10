@@ -1,3 +1,4 @@
+import type { SendingSettings, SendingSettingsInput } from "../shared/sending";
 import type { ReplyRecipients } from "../shared/reply-recipients";
 import type {
   BouncedRecipient,
@@ -587,3 +588,19 @@ export const restoreThreadContact = (threadId: number) =>
 
 export const deleteThreadNote = (threadId: number, noteId: number) =>
   request<{ ok: true }>(`/threads/${threadId}/notes/${noteId}`, { method: "DELETE" });
+
+export const fetchSendingSettings = () => request<SendingSettings>("/settings/sending");
+
+export const updateSendingSettings = (input: SendingSettingsInput) =>
+  request<{ ok: true }>("/settings/sending", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+
+export const testSmtpRelay = (input: SendingSettingsInput & { to?: string; from_mailbox_id?: number }) =>
+  request<{ ok: true; sent: boolean }>("/settings/sending/test", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });

@@ -67,7 +67,7 @@ See the [full feature list](docs/features.md) for the details.
 2. **Secure.** The setup screen walks you through turning on Cloudflare Access.
 3. **Connect.** Point your email domain at Mailroom + and start working.
 
-You will need a domain on Cloudflare, R2 enabled, and the Workers Paid plan (for outbound email).
+You will need a domain on Cloudflare, R2 enabled, and the Workers Paid plan (for outbound email through Cloudflare, or bring your own SMTP relay).
 Prefer to set things up by hand? Follow the [manual deployment guide](docs/deployment.md).
 
 ## Built on

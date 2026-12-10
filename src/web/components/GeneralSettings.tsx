@@ -9,6 +9,7 @@ import { fetchGeneralSettings, updateDefaultSignature, updateReplyGreeting } fro
 import { isIosBrowser, useInstallState } from "../pwa";
 import { setTheme, useTheme, type ThemeChoice } from "../theme";
 import { RichTextEditor } from "./RichTextEditor";
+import { SendingSetting } from "./SendingSettings";
 import { normalizeSignature } from "../../shared/signature";
 import {
   DEFAULT_REPLY_GREETING_TEMPLATE,
@@ -63,6 +64,8 @@ export function GeneralSettings(props: {
           savedTemplate={settings.data?.reply_greeting_template ?? null}
           loading={settings.isLoading || settings.isError}
         />
+
+        <SendingSetting />
 
         <AppearanceSetting />
 

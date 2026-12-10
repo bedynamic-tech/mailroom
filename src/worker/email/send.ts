@@ -1,8 +1,12 @@
 /**
- * Outbound mail via Cloudflare Email Sending (send_email binding).
- * Callers only see this interface, so swapping providers (e.g. Resend)
- * means reimplementing this one function.
+ * Outbound mail. Sends through Cloudflare Email Sending (send_email binding)
+ * by default, or through an SMTP relay when Settings chooses one. Callers
+ * only see this interface, so the provider is decided here alone.
  */
+import { buildMimeMessage, createMessageId, envelopeAddress } from "./mime.ts";
+import { smtpSend, type SmtpConfig, type SmtpConnect } from "./smtp.ts";
+import { isSmtpSecurity } from "../../shared/sending.ts";
+
 /** Matches the `attachments` entries accepted by the send_email binding. */
 export interface OutgoingAttachment {
   /** Raw text or binary content (never base64 on the Workers binding). */
@@ -41,6 +45,8 @@ export interface OutgoingEmail {
 export const FORWARD_HEADER = "X-Mailroom-Forward";
 
 export interface SendEmailEnv {
+  /** Test hook: replaces Workers TCP sockets for the SMTP path. */
+  SMTP_CONNECT?: SmtpConnect;
   EMAIL: {
     send(message: {
       from: string | { email: string; name?: string };
@@ -65,13 +71,19 @@ export interface SendResult {
   messageId: string;
 }
 
-export async function sendEmail(env: SendEmailEnv, mail: OutgoingEmail): Promise<SendResult> {
+/** Read for the sending method; without a DB mail goes through Cloudflare. */
+type SendEnv = SendEmailEnv & { DB?: D1Database };
+
+export async function sendEmail(env: SendEnv, mail: OutgoingEmail): Promise<SendResult> {
   const headers: Record<string, string> = {};
   if (mail.inReplyTo) headers["In-Reply-To"] = mail.inReplyTo;
   if (mail.references?.length) headers["References"] = mail.references.join(" ");
   if (mail.autoSubmitted) headers["Auto-Submitted"] = mail.autoSubmitted;
   if (mail.attemptId) headers["X-Mailroom-Attempt"] = mail.attemptId;
   if (mail.forwardedByRule !== undefined) headers[FORWARD_HEADER] = String(mail.forwardedByRule);
+
+  const smtp = await loadSmtpRelay(env);
+  if (smtp) return sendViaSmtp(env, smtp, mail, headers);
 
   if (!env.EMAIL) throw new Error("Email sending isn't configured for this deployment");
   const result = await env.EMAIL.send({
@@ -93,4 +105,80 @@ export async function sendEmail(env: SendEmailEnv, mail: OutgoingEmail): Promise
     ? result.messageId
     : `<${result.messageId}>`;
   return { messageId };
+}
+
+/** The saved SMTP relay when Settings chooses SMTP, otherwise null (Cloudflare). */
+export async function loadSmtpRelay(env: { DB?: D1Database }): Promise<SmtpConfig | null> {
+  if (!env.DB) return null;
+  const row = await env.DB.prepare(
+    `SELECT send_method, smtp_host, smtp_port, smtp_security, smtp_username, smtp_password
+     FROM global_settings WHERE id = 1`,
+  ).first<{
+    send_method: string | null;
+    smtp_host: string | null;
+    smtp_port: number | null;
+    smtp_security: string | null;
+    smtp_username: string | null;
+    smtp_password: string | null;
+  }>();
+  if (row?.send_method !== "smtp") return null;
+  if (!row.smtp_host || !row.smtp_port || !isSmtpSecurity(row.smtp_security)) {
+    throw new Error("The SMTP relay isn't fully set up. Finish it in Settings > General > Sending.");
+  }
+  return {
+    host: row.smtp_host,
+    port: Number(row.smtp_port),
+    security: row.smtp_security,
+    username: row.smtp_username ?? "",
+    password: row.smtp_password ?? "",
+  };
+}
+
+async function smtpConnect(env: Pick<SendEmailEnv, "SMTP_CONNECT">): Promise<SmtpConnect> {
+  if (env.SMTP_CONNECT) return env.SMTP_CONNECT;
+  // Loaded lazily: cloudflare:sockets only exists inside the Workers runtime.
+  const { connectSmtp } = await import("./smtp-socket.ts");
+  return connectSmtp;
+}
+
+/**
+ * Sends through an SMTP relay. Mailroom writes the Message-ID itself, so
+ * replies thread back exactly as with Cloudflare. The envelope sender is the
+ * From address, so bounce notices come back to the Inbox that sent the mail.
+ */
+export async function sendViaSmtp(
+  env: Pick<SendEmailEnv, "SMTP_CONNECT">,
+  config: SmtpConfig,
+  mail: OutgoingEmail,
+  headers: Record<string, string> = {},
+): Promise<SendResult> {
+  const recipients = [...mail.to, ...(mail.cc ?? []), ...(mail.bcc ?? [])].map(envelopeAddress);
+  const from = envelopeAddress(mail.from.address);
+  for (const address of [from, ...recipients]) {
+    if (!/^[^\s<>@]+@[^\s<>@]+$/.test(address)) throw new Error(`Invalid email address: ${address}`);
+  }
+  const messageId = createMessageId(from);
+  const data = buildMimeMessage({
+    from: mail.from,
+    to: mail.to,
+    cc: mail.cc,
+    subject: mail.subject,
+    text: mail.text,
+    html: mail.html,
+    attachments: mail.attachments,
+    replyTo: mail.replyTo,
+    messageId,
+    headers,
+  });
+  await smtpSend(await smtpConnect(env), config, {
+    from,
+    recipients: [...new Set(recipients.map((address) => address.toLowerCase()))],
+    data,
+  });
+  return { messageId };
+}
+
+/** Signs in to a relay without sending anything, to check the settings. */
+export async function checkSmtpRelay(env: Pick<SendEmailEnv, "SMTP_CONNECT">, config: SmtpConfig): Promise<void> {
+  await smtpSend(await smtpConnect(env), config);
 }
