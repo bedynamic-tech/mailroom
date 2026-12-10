@@ -22,7 +22,7 @@ export interface SmtpConfig {
 export interface SmtpSocket {
   readable: ReadableStream<Uint8Array>;
   writable: WritableStream<Uint8Array>;
-  startTls(options?: { expectedServerHostname?: string }): SmtpSocket;
+  startTls(): SmtpSocket;
   close(): Promise<void>;
 }
 
@@ -62,6 +62,8 @@ class Connection {
   private decoder = new TextDecoder();
 
   socket: SmtpSocket;
+  /** Set once STARTTLS has been accepted, so a later failure can be explained. */
+  upgraded = false;
 
   constructor(socket: SmtpSocket) {
     this.socket = socket;
@@ -69,10 +71,13 @@ class Connection {
     this.writer = socket.writable.getWriter();
   }
 
-  async upgrade(hostname: string): Promise<void> {
+  async upgrade(): Promise<void> {
     this.reader.releaseLock();
     this.writer.releaseLock();
-    this.socket = this.socket.startTls({ expectedServerHostname: hostname });
+    // No options: Workers rejects expectedServerHostname here, and the
+    // certificate is already checked against the host given to connect().
+    this.socket = this.socket.startTls();
+    this.upgraded = true;
     this.reader = this.socket.readable.getReader();
     this.writer = this.socket.writable.getWriter();
     this.buffer = "";
@@ -199,6 +204,11 @@ export async function smtpSend(
   } catch (error) {
     if (error instanceof SmtpError) throw error;
     const message = error instanceof Error ? error.message : String(error);
+    if (connection.upgraded) {
+      throw new SmtpError(
+        `Starting TLS with ${config.host}:${config.port} failed: ${message.replace(/\.$/, "")}. Try TLS on port 465.`,
+      );
+    }
     throw new SmtpError(`Couldn't reach ${config.host}:${config.port}: ${message}`);
   } finally {
     await connection.close();
@@ -215,7 +225,7 @@ async function converse(connection: Connection, config: SmtpConfig, envelope?: S
       throw new SmtpError("The SMTP server doesn't offer STARTTLS on this port. Try TLS on port 465.");
     }
     await connection.command("STARTTLS", [220]);
-    await connection.upgrade(config.host);
+    await connection.upgrade();
     hello = await connection.command(`EHLO ${helo}`, [250]);
   }
 
