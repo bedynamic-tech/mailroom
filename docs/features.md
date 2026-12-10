@@ -103,6 +103,21 @@ A detailed tour of everything Mailroom + does. For a quick overview, see the [RE
   as described in [docs/deployment.md](deployment.md#track-bounces).
   Adding an Inbox on a new domain lists this step in its setup checklist.
   Bounce notices that do reach an Inbox are read too.
+- **SMTP relay.** Mail goes out through Cloudflare Email Sending by default.
+  To use your own provider instead (Postmark, Mailgun, SES, Microsoft 365 and
+  so on), open **Settings > General > Sending**, choose **SMTP relay** and
+  enter the host, security (STARTTLS on 587 or TLS on 465), username and
+  password. Workers can't connect on port 25. Everything Mailroom sends uses
+  the relay: replies, new emails, forwards, Mail Rule forwards and notification
+  emails, with attachments and inline images. Mail is still sent from each
+  Inbox's own address, so the relay must allow those domains. **Check
+  sign-in** tests the details without sending, and **Send test** sends a short
+  email from an Inbox you choose; both use the details as typed, before you
+  save. The password is stored in your database and never sent back to the
+  browser. Mailroom writes each email's Message-ID itself, so replies thread
+  as before, and the sender address is the Inbox, so bounce notices come back
+  to the Inbox and show on the message. Switching back to Cloudflare keeps the
+  relay details for later.
 - **Bounced address warnings.** When you add an address that has bounced
   before to To, Cc or Bcc, it turns red with a warning under the field, since
   sending to it again can hurt your sender reputation. Hover over it to see why

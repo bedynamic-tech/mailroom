@@ -1,0 +1,263 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFileSync, readdirSync } from "node:fs";
+import { DatabaseSync } from "node:sqlite";
+import { buildMimeMessage, encodeHeaderText, quotedPrintable } from "../src/worker/email/mime.ts";
+import { dotStuff, smtpSend } from "../src/worker/email/smtp.ts";
+import { sendEmail, loadSmtpRelay } from "../src/worker/email/send.ts";
+import { validateSmtpFields } from "../src/shared/sending.ts";
+
+/**
+ * A scripted SMTP server behind a fake Workers socket. `options` tweak its
+ * answers; `log` records every command and the DATA it received.
+ */
+function fakeServer(options = {}) {
+  const log = { commands: [], data: "", tls: false, closed: false, hostname: null };
+  const encoder = new TextEncoder();
+  const decoder = new TextDecoder();
+
+  function socket(secure, greeting) {
+    let controller;
+    const readable = new ReadableStream({
+      start(c) {
+        controller = c;
+        if (greeting) c.enqueue(encoder.encode(greeting));
+      },
+    });
+    const send = (text) => controller.enqueue(encoder.encode(text));
+    let pending = "";
+    let inData = false;
+    const writable = new WritableStream({
+      write(chunk) {
+        pending += decoder.decode(chunk);
+        for (;;) {
+          if (inData) {
+            const end = pending.indexOf("\r\n.\r\n");
+            if (end < 0) return;
+            log.data = pending.slice(0, end + 2);
+            pending = pending.slice(end + 5);
+            inData = false;
+            send(options.rejectData ? "554 5.7.1 Message rejected\r\n" : "250 2.0.0 Ok: queued\r\n");
+            continue;
+          }
+          const end = pending.indexOf("\r\n");
+          if (end < 0) return;
+          const line = pending.slice(0, end);
+          pending = pending.slice(end + 2);
+          log.commands.push(line);
+          const verb = line.split(/[ :]/)[0].toUpperCase();
+          if (verb === "EHLO") {
+            const caps = [];
+            if (!secure && !options.noStartTls) caps.push("STARTTLS");
+            caps.push(options.auth ?? "AUTH PLAIN LOGIN");
+            send(`250-relay.test Hello\r\n${caps.map((cap, i) => `250${i === caps.length - 1 ? " " : "-"}${cap}\r\n`).join("")}`);
+          } else if (verb === "STARTTLS") send("220 Ready to start TLS\r\n");
+          else if (verb === "AUTH") {
+            if (line.startsWith("AUTH LOGIN")) send("334 VXNlcm5hbWU6\r\n");
+            else send(options.badAuth ? "535 5.7.8 Authentication failed\r\n" : "235 2.7.0 Authenticated\r\n");
+          } else if (log.commands.at(-2) === "AUTH LOGIN") send("334 UGFzc3dvcmQ6\r\n");
+          else if (log.commands.at(-3) === "AUTH LOGIN") send("235 2.7.0 Authenticated\r\n");
+          else if (verb === "MAIL") send("250 2.1.0 Ok\r\n");
+          else if (verb === "RCPT") {
+            send(options.rejectRecipient && line.includes(options.rejectRecipient)
+              ? "550 5.1.1 User unknown\r\n"
+              : "250 2.1.5 Ok\r\n");
+          } else if (verb === "DATA") {
+            inData = true;
+            send("354 End data with <CR><LF>.<CR><LF>\r\n");
+          } else if (verb === "QUIT") {
+            send("221 Bye\r\n");
+            controller.close();
+          } else send("500 Unknown\r\n");
+        }
+      },
+    });
+    return {
+      readable,
+      writable,
+      startTls(tlsOptions) {
+        log.tls = true;
+        log.hostname = tlsOptions?.expectedServerHostname ?? null;
+        return socket(true);
+      },
+      async close() { log.closed = true; },
+    };
+  }
+
+  const connect = (address, connectOptions) => {
+    log.address = address;
+    log.secureTransport = connectOptions.secureTransport;
+    return socket(connectOptions.secureTransport === "on", "220 relay.test ESMTP\r\n");
+  };
+  return { connect, log };
+}
+
+const config = { host: "smtp.relay.test", port: 587, security: "starttls", username: "user@acme.com", password: "s3cret" };
+
+test("STARTTLS relay: upgrades, signs in with PLAIN and sends the envelope", async () => {
+  const server = fakeServer();
+  await smtpSend(server.connect, config, {
+    from: "help@acme.com",
+    recipients: ["jane@customer.org", "boss@acme.com"],
+    data: "Subject: Hi\r\n\r\n.leading dot\r\nbody\r\n",
+  });
+  assert.equal(server.log.secureTransport, "starttls");
+  assert.equal(server.log.tls, true);
+  assert.equal(server.log.hostname, "smtp.relay.test");
+  assert.deepEqual(server.log.commands.map((line) => line.split(" ")[0]), [
+    "EHLO", "STARTTLS", "EHLO", "AUTH", "MAIL", "RCPT", "RCPT", "DATA", "QUIT",
+  ]);
+  const auth = server.log.commands.find((line) => line.startsWith("AUTH PLAIN "));
+  assert.equal(Buffer.from(auth.slice(11), "base64").toString(), "\0user@acme.com\0s3cret");
+  assert.ok(server.log.commands.includes("MAIL FROM:<help@acme.com>"));
+  assert.match(server.log.data, /\r\n\.\.leading dot\r\n/);
+  assert.equal(server.log.closed, true);
+});
+
+test("implicit TLS relay uses AUTH LOGIN when PLAIN is not offered", async () => {
+  const server = fakeServer({ auth: "AUTH LOGIN" });
+  await smtpSend(server.connect, { ...config, port: 465, security: "tls" });
+  assert.equal(server.log.secureTransport, "on");
+  assert.equal(server.log.tls, false);
+  assert.deepEqual(server.log.commands.slice(1, 4), [
+    "AUTH LOGIN",
+    Buffer.from("user@acme.com").toString("base64"),
+    Buffer.from("s3cret").toString("base64"),
+  ]);
+});
+
+test("a wrong password is reported without echoing credentials", async () => {
+  const server = fakeServer({ badAuth: true });
+  await assert.rejects(smtpSend(server.connect, config), (error) => {
+    assert.match(error.message, /Signing in to the SMTP server failed: 535/);
+    assert.doesNotMatch(error.message, /s3cret|c2VjcmV0/);
+    return true;
+  });
+});
+
+test("STARTTLS missing on the port is explained", async () => {
+  const server = fakeServer({ noStartTls: true });
+  await assert.rejects(smtpSend(server.connect, config), /doesn't offer STARTTLS/);
+});
+
+test("a rejected recipient fails the send and names the address", async () => {
+  const server = fakeServer({ rejectRecipient: "nobody@" });
+  await assert.rejects(
+    smtpSend(server.connect, config, { from: "help@acme.com", recipients: ["nobody@acme.com"], data: "x\r\n" }),
+    /Recipient nobody@acme.com failed: 550/,
+  );
+});
+
+test("dot stuffing escapes leading dots and terminates data", () => {
+  assert.equal(dotStuff(".a\nb\r\n.c"), "..a\r\nb\r\n..c\r\n.\r\n");
+});
+
+test("quoted-printable keeps lines short and 7-bit", () => {
+  const qp = quotedPrintable(`Café ${"x".repeat(100)} \n.dot`);
+  for (const line of qp.split("\r\n")) assert.ok(line.length <= 76, line);
+  assert.match(qp, /^Caf=C3=A9 x/);
+  assert.match(qp, /\r\n=2Edot$/);
+  assert.match(quotedPrintable("trailing "), /=20$/);
+});
+
+test("non-ASCII subjects become RFC 2047 encoded words", () => {
+  assert.equal(encodeHeaderText("Plain subject"), "Plain subject");
+  const encoded = encodeHeaderText("Résumé attached");
+  assert.match(encoded, /^=\?UTF-8\?B\?[A-Za-z0-9+/=]+\?=$/);
+});
+
+test("MIME message nests text, HTML, inline images and attachments", () => {
+  const message = buildMimeMessage({
+    from: { address: "help@acme.com", name: "Acme Support" },
+    to: ["jane@customer.org"],
+    cc: ["Bob Smith <bob@customer.org>"],
+    subject: "Re: Order",
+    text: "Hello",
+    html: '<p>Hello <img src="cid:logo@acme"></p>',
+    attachments: [
+      { content: new Uint8Array([1, 2, 3]), filename: "logo.png", type: "image/png", disposition: "inline", contentId: "logo@acme" },
+      { content: "a,b\n", filename: "résumé.csv", type: "text/csv", disposition: "attachment" },
+    ],
+    messageId: "<abc@acme.com>",
+    headers: { "In-Reply-To": "<prev@customer.org>", References: "<root@customer.org> <prev@customer.org>" },
+  });
+  assert.match(message, /^From: Acme Support <help@acme\.com>\r\n/);
+  assert.match(message, /\r\nCc: Bob Smith <bob@customer\.org>\r\n/);
+  assert.match(message, /\r\nMessage-ID: <abc@acme\.com>\r\n/);
+  assert.match(message, /\r\nIn-Reply-To: <prev@customer\.org>\r\n/);
+  assert.doesNotMatch(message, /^Bcc:/m);
+  const mixed = message.indexOf("multipart/mixed");
+  const alternative = message.indexOf("multipart/alternative");
+  const related = message.indexOf("multipart/related");
+  assert.ok(mixed > 0 && alternative > mixed && related > alternative);
+  assert.match(message, /Content-ID: <logo@acme>/);
+  assert.match(message, /Content-Disposition: inline; filename="logo\.png"/);
+  assert.match(message, /filename\*=UTF-8''r%C3%A9sum%C3%A9\.csv/);
+  assert.match(message, /\r\nAQID\r\n/);
+  assert.ok(/^[\x00-\x7f]*$/.test(message), "message is 7-bit");
+});
+
+function settingsDb(t) {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  for (const file of readdirSync("migrations").filter((file) => file.endsWith(".sql")).sort()) {
+    db.exec(readFileSync(`migrations/${file}`, "utf8"));
+  }
+  const statement = (sql, args = []) => ({
+    bind: (...values) => statement(sql, values),
+    async first() { return db.prepare(sql).get(...args) ?? null; },
+    async run() { db.prepare(sql).run(...args); return { meta: {} }; },
+  });
+  return { db, DB: { prepare: statement } };
+}
+
+test("sendEmail keeps using Cloudflare by default", async (t) => {
+  const { DB } = settingsDb(t);
+  assert.equal(await loadSmtpRelay({ DB }), null);
+  let sent = null;
+  const EMAIL = { async send(message) { sent = message; return { messageId: "cf-123" }; } };
+  const result = await sendEmail({ DB, EMAIL }, {
+    from: { address: "help@acme.com" }, to: ["jane@customer.org"], subject: "Hi", text: "Hello",
+  });
+  assert.equal(result.messageId, "<cf-123>");
+  assert.equal(sent.subject, "Hi");
+});
+
+test("sendEmail goes through the SMTP relay when Settings choose it", async (t) => {
+  const { db, DB } = settingsDb(t);
+  db.exec(`UPDATE global_settings SET send_method = 'smtp', smtp_host = 'smtp.relay.test', smtp_port = 587,
+    smtp_security = 'starttls', smtp_username = 'user@acme.com', smtp_password = 's3cret' WHERE id = 1`);
+  const server = fakeServer();
+  const EMAIL = { async send() { throw new Error("Cloudflare should not be used"); } };
+  const result = await sendEmail({ DB, EMAIL, SMTP_CONNECT: server.connect }, {
+    from: { address: "help@acme.com", name: "Acme" },
+    to: ["jane@customer.org"],
+    cc: ["bob@customer.org"],
+    bcc: ["audit@acme.com"],
+    subject: "Re: Order",
+    text: "Hello",
+    inReplyTo: "<prev@customer.org>",
+    references: ["<root@customer.org>", "<prev@customer.org>"],
+    attemptId: "attempt-1",
+  });
+  assert.match(result.messageId, /^<[0-9a-f-]{36}@acme\.com>$/);
+  assert.deepEqual(
+    server.log.commands.filter((line) => line.startsWith("RCPT")),
+    ["RCPT TO:<jane@customer.org>", "RCPT TO:<bob@customer.org>", "RCPT TO:<audit@acme.com>"],
+  );
+  assert.ok(server.log.data.includes(`Message-ID: ${result.messageId}`));
+  assert.match(server.log.data, /In-Reply-To: <prev@customer\.org>/);
+  assert.match(server.log.data, /References: <root@customer\.org> <prev@customer\.org>/);
+  assert.match(server.log.data, /X-Mailroom-Attempt: attempt-1/);
+  assert.doesNotMatch(server.log.data, /audit@acme\.com/);
+});
+
+test("SMTP fields are validated with actionable errors", () => {
+  assert.deepEqual(validateSmtpFields({ host: "SMTP.Example.com", security: "starttls", username: "u", password: "p" }), {
+    host: "smtp.example.com", port: 587, security: "starttls", username: "u", password: "p",
+  });
+  assert.equal(validateSmtpFields({ host: "smtp.example.com", security: "tls", username: "u" }).password, null);
+  assert.match(validateSmtpFields({ host: "smtp.example.com", port: 25, security: "starttls", username: "u" }).error, /port 25/);
+  assert.match(validateSmtpFields({ host: "bad host", security: "tls", username: "u" }).error, /host name/);
+  assert.match(validateSmtpFields({ host: "smtp.example.com", security: "tls", username: "" }).error, /username/);
+});
