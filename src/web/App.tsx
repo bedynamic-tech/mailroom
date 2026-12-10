@@ -26,6 +26,7 @@ import { ContactSettings } from "./components/ContactSettings";
 import { GeneralSettings } from "./components/GeneralSettings";
 import { NotificationSettings } from "./components/NotificationSettings";
 import { SpamSettings } from "./components/SpamSettings";
+import { SendingSettings } from "./components/SendingSettings";
 import { MailRulesSettings } from "./components/MailRulesSettings";
 import { ComposeEmailProvider, useCompose } from "./components/ComposeEmail";
 import { InboxIcon } from "./components/Icons";
@@ -37,7 +38,7 @@ import { useUnreadBadge } from "./pwa";
 import { mailboxDomain } from "../shared/mailbox-domains";
 
 type WorkspaceView = "inbox" | "archive" | "contacts" | "settings";
-type SettingsSection = "general" | "notifications" | "inboxes" | "contacts" | "rules" | "spam" | "ai";
+type SettingsSection = "general" | "notifications" | "inboxes" | "sending" | "contacts" | "rules" | "spam" | "ai";
 
 export function App() {
   return (
@@ -81,6 +82,7 @@ export function App() {
         element={<Workspace view="settings" settingsSection="notifications" />}
       />
       <Route path="/settings/spam" element={<Workspace view="settings" settingsSection="spam" />} />
+      <Route path="/settings/sending" element={<Workspace view="settings" settingsSection="sending" />} />
       <Route path="/settings/ai" element={<Workspace view="settings" settingsSection="ai" />} />
       <Route
         path="/settings/inboxes"
@@ -357,6 +359,17 @@ function Workspace(props: {
               onOpenNotifications={() => navigate("/settings/notifications")}
               onOpenInboxes={openInboxSettings}
               onOpenContacts={() => navigate("/contacts")}
+              onOpenRules={() => navigate("/settings/rules")}
+              onOpenSpam={() => navigate("/settings/spam")}
+              onOpenAi={() => navigate("/settings/ai")}
+            />
+          ) : props.settingsSection === "sending" ? (
+            <SendingSettings
+              onBack={() => navigate("/inbox")}
+              onOpenGeneral={() => navigate("/settings/general")}
+              onOpenNotifications={() => navigate("/settings/notifications")}
+              onOpenInboxes={openInboxSettings}
+              onOpenContacts={() => navigate("/settings/contacts")}
               onOpenRules={() => navigate("/settings/rules")}
               onOpenSpam={() => navigate("/settings/spam")}
               onOpenAi={() => navigate("/settings/ai")}

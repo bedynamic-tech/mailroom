@@ -14,7 +14,7 @@ import type { SmtpConfig, SmtpConnect } from "../email/smtp.ts";
 type SendingEnv = { Bindings: { DB: D1Database; EMAIL?: unknown; SMTP_CONNECT?: SmtpConnect } };
 
 /**
- * Settings > General > Sending: Cloudflare Email Sending or an SMTP relay.
+ * Settings > Sending: Cloudflare Email Sending or an SMTP relay.
  * The relay password is write-only; reads only say whether one is saved.
  */
 export const sendingApi = new Hono<SendingEnv>();
