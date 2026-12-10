@@ -237,7 +237,7 @@ function SendingSetting() {
               </Field>
             </div>
             <p className="text-xs leading-5 text-muted-foreground">
-              Workers can&rsquo;t connect on port 25, so use 587 with STARTTLS or 465 with TLS. Mail
+              Workers can&rsquo;t connect on port 25. TLS on 465 is the most reliable; STARTTLS on 587 also works. Mail
               is sent from each inbox&rsquo;s own address, so your relay must allow those domains.
               The password is stored on your server and never shown again.
             </p>

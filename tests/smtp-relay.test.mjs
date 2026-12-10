@@ -75,9 +75,9 @@ function fakeServer(options = {}) {
     return {
       readable,
       writable,
-      startTls(tlsOptions) {
+      startTls(...args) {
         log.tls = true;
-        log.hostname = tlsOptions?.expectedServerHostname ?? null;
+        log.startTlsArgs = args;
         return socket(true);
       },
       async close() { log.closed = true; },
@@ -103,7 +103,8 @@ test("STARTTLS relay: upgrades, signs in with PLAIN and sends the envelope", asy
   });
   assert.equal(server.log.secureTransport, "starttls");
   assert.equal(server.log.tls, true);
-  assert.equal(server.log.hostname, "smtp.relay.test");
+  // Workers rejects startTls options such as expectedServerHostname.
+  assert.deepEqual(server.log.startTlsArgs, []);
   assert.deepEqual(server.log.commands.map((line) => line.split(" ")[0]), [
     "EHLO", "STARTTLS", "EHLO", "AUTH", "MAIL", "RCPT", "RCPT", "DATA", "QUIT",
   ]);
@@ -260,4 +261,19 @@ test("SMTP fields are validated with actionable errors", () => {
   assert.match(validateSmtpFields({ host: "smtp.example.com", port: 25, security: "starttls", username: "u" }).error, /port 25/);
   assert.match(validateSmtpFields({ host: "bad host", security: "tls", username: "u" }).error, /host name/);
   assert.match(validateSmtpFields({ host: "smtp.example.com", security: "tls", username: "" }).error, /username/);
+});
+
+test("a failure after STARTTLS is reported as a TLS problem", async () => {
+  const server = fakeServer();
+  const connect = (address, options) => {
+    const socket = server.connect(address, options);
+    return {
+      ...socket,
+      startTls() {
+        const broken = new ReadableStream({ start(c) { c.error(new Error("Stream was cancelled.")); } });
+        return { readable: broken, writable: new WritableStream(), startTls() {}, async close() {} };
+      },
+    };
+  };
+  await assert.rejects(smtpSend(connect, config), /Starting TLS with smtp\.relay\.test:587 failed: Stream was cancelled\. Try TLS on port 465/);
 });
