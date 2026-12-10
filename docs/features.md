@@ -105,7 +105,7 @@ A detailed tour of everything Mailroom + does. For a quick overview, see the [RE
   Bounce notices that do reach an Inbox are read too.
 - **SMTP relay.** Mail goes out through Cloudflare Email Sending by default.
   To use your own provider instead (Postmark, Mailgun, SES, Microsoft 365 and
-  so on), open **Settings > General > Sending**, choose **SMTP relay** and
+  so on), open **Settings > Sending**, choose **SMTP relay** and
   enter the host, security (STARTTLS on 587 or TLS on 465), username and
   password. Workers can't connect on port 25. Everything Mailroom sends uses
   the relay: replies, new emails, forwards, Mail Rule forwards and notification

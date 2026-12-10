@@ -123,7 +123,7 @@ export async function loadSmtpRelay(env: { DB?: D1Database }): Promise<SmtpConfi
   }>();
   if (row?.send_method !== "smtp") return null;
   if (!row.smtp_host || !row.smtp_port || !isSmtpSecurity(row.smtp_security)) {
-    throw new Error("The SMTP relay isn't fully set up. Finish it in Settings > General > Sending.");
+    throw new Error("The SMTP relay isn't fully set up. Finish it in Settings > Sending.");
   }
   return {
     host: row.smtp_host,

@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { useNavigate } from "react-router";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import {
@@ -9,7 +10,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { ArrowLeftIcon, CheckIcon, ChevronDownIcon } from "./Icons";
 
-export type SettingsSection = "general" | "notifications" | "inboxes" | "contacts" | "rules" | "spam" | "ai";
+export type SettingsSection = "general" | "notifications" | "inboxes" | "sending" | "contacts" | "rules" | "spam" | "ai";
 
 export function SettingsHeader(props: {
   active: SettingsSection;
@@ -22,10 +23,13 @@ export function SettingsHeader(props: {
   onOpenSpam: () => void;
   onOpenAi: () => void;
 }) {
+  // Sending opens by route, so the other Settings pages need no extra prop for it.
+  const navigate = useNavigate();
   const sections: { id: SettingsSection; label: string; open: () => void }[] = [
     { id: "general", label: "General", open: props.onOpenGeneral },
     { id: "notifications", label: "Notifications", open: props.onOpenNotifications },
     { id: "inboxes", label: "Inboxes", open: props.onOpenInboxes },
+    { id: "sending", label: "Sending", open: () => navigate("/settings/sending") },
     { id: "contacts", label: "Contacts", open: props.onOpenContacts },
     { id: "rules", label: "Rules", open: props.onOpenRules },
     { id: "spam", label: "Spam", open: props.onOpenSpam },

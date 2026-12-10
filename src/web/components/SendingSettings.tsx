@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/select";
 import { fetchMailboxes, fetchSendingSettings, testSmtpRelay, updateSendingSettings } from "../api";
 import { OptionGroup } from "./BlockSenderDialog";
-import { SettingsBlock, SettingsPanel } from "./SettingsNavigation";
+import { SettingsBlock, SettingsHeader, SettingsPage, SettingsPanel } from "./SettingsNavigation";
 import {
   DEFAULT_SMTP_PORT,
   type SendMethod,
@@ -39,8 +39,38 @@ function formFrom(settings: SendingSettings | undefined): SmtpForm {
 
 const errorText = (error: unknown, fallback: string) => (error instanceof Error ? error.message : fallback);
 
-/** Settings > General > Sending: Cloudflare Email Sending or an SMTP relay. */
-export function SendingSetting() {
+/** Settings > Sending: Cloudflare Email Sending or an SMTP relay. */
+export function SendingSettings(props: {
+  onBack: () => void;
+  onOpenGeneral: () => void;
+  onOpenNotifications: () => void;
+  onOpenInboxes: () => void;
+  onOpenContacts: () => void;
+  onOpenRules: () => void;
+  onOpenSpam: () => void;
+  onOpenAi: () => void;
+}) {
+  return (
+    <div className="flex h-full min-w-0 flex-col bg-canvas">
+      <SettingsHeader
+        active="sending"
+        onBack={props.onBack}
+        onOpenGeneral={props.onOpenGeneral}
+        onOpenNotifications={props.onOpenNotifications}
+        onOpenInboxes={props.onOpenInboxes}
+        onOpenContacts={props.onOpenContacts}
+        onOpenRules={props.onOpenRules}
+        onOpenSpam={props.onOpenSpam}
+        onOpenAi={props.onOpenAi}
+      />
+      <SettingsPage>
+        <SendingSetting />
+      </SettingsPage>
+    </div>
+  );
+}
+
+function SendingSetting() {
   const queryClient = useQueryClient();
   const settings = useQuery({ queryKey: ["settings", "sending"], queryFn: fetchSendingSettings });
   const mailboxes = useQuery({ queryKey: ["mailboxes"], queryFn: fetchMailboxes });
@@ -104,7 +134,7 @@ export function SendingSetting() {
   return (
     <SettingsBlock
       id="sending-settings-heading"
-      title="Sending"
+      title="Sending method"
       description="How Mailroom sends replies, new emails, forwards and notification emails."
     >
       <SettingsPanel>
