@@ -118,14 +118,19 @@ A detailed tour of everything Mailroom + does. For a quick overview, see the [RE
   as before, and the sender address is the Inbox, so bounce notices come back
   to the Inbox and show on the message. Switching back to Cloudflare keeps the
   relay details for later.
-- **SMTP2GO API key.** Instead of an SMTP login, **Settings > Sending** can
-  send through SMTP2GO's HTTP API with an API key. It needs no SMTP
-  connection, so it avoids socket and port problems. Create a key in SMTP2GO
-  with permission to send email and verify your Inbox domains there. Replies,
-  Bcc, attachments and inline images all go through the API, and **Send test**
-  checks the key. Like the SMTP password, the key is never sent back to the
-  browser. SMTP connections that fail before the server answers are retried
-  once, and errors name the step that failed.
+- **Relay API keys.** Under **SMTP relay**, choose the **Authentication**:
+  an SMTP username and password, or a provider API key. With an API key,
+  pick the provider (SMTP2GO, Postmark, Mailgun, SendGrid, Resend or Brevo)
+  and paste its key; Mailgun also needs the sending domain and region (US or
+  EU). Only the fields for the chosen mode are shown. API sends go over HTTPS,
+  so no SMTP connection is needed. Replies, Bcc, attachments and inline images
+  all go through the API (Brevo has no inline images, so those arrive as
+  attachments). Mailgun is sent the exact message Mailroom builds; the others
+  get Mailroom's Message-ID as a header, and replies also thread by
+  References and subject. **Send test** checks the key. Keys, like the SMTP
+  password, are never sent back to the browser, and a saved key is kept only
+  for the provider it was saved for. SMTP connections that fail before the
+  server answers are retried once, and errors name the step that failed.
 - **Bounced address warnings.** When you add an address that has bounced
   before to To, Cc or Bcc, it turns red with a warning under the field, since
   sending to it again can hurt your sender reputation. Hover over it to see why

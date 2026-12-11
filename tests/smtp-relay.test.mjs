@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { buildMimeMessage, encodeHeaderText, quotedPrintable } from "../src/worker/email/mime.ts";
 import { dotStuff, smtpSend } from "../src/worker/email/smtp.ts";
 import { sendEmail, loadSmtpRelay } from "../src/worker/email/send.ts";
-import { smtp2goPayload, smtp2goSend } from "../src/worker/email/smtp2go.ts";
+import { buildApiRequest, sendViaApi } from "../src/worker/email/relay-api.ts";
 import { validateSmtpFields } from "../src/shared/sending.ts";
 
 /**
@@ -321,28 +321,16 @@ test("a connection that keeps failing names the step and the setting to check", 
 
 test("sendEmail goes through the SMTP2GO API when Settings choose an API key", async (t) => {
   const { db, DB } = settingsDb(t);
-  db.exec(`UPDATE global_settings SET send_method = 'smtp', smtp_transport = 'smtp2go_api',
-    smtp2go_api_key = 'api-KEY123' WHERE id = 1`);
+  db.exec(`UPDATE global_settings SET send_method = 'smtp', relay_auth = 'api_key', relay_provider = 'smtp2go',
+    relay_api_key = 'api-KEY123' WHERE id = 1`);
   assert.equal(await loadSmtpRelay({ DB }), null);
   let request = null;
-  const SMTP2GO_FETCH = async (url, init) => {
+  const RELAY_FETCH = async (url, init) => {
     request = { url, init, body: JSON.parse(init.body) };
     return new Response(JSON.stringify({ data: { succeeded: 1, failed: 0, failures: [], email_id: "x" } }));
   };
   const EMAIL = { async send() { throw new Error("Cloudflare should not be used"); } };
-  const result = await sendEmail({ DB, EMAIL, SMTP2GO_FETCH }, {
-    from: { address: "help@acme.com", name: "Acme Support" },
-    to: ["jane@customer.org"],
-    bcc: ["audit@acme.com"],
-    subject: "Re: Order",
-    text: "Hello",
-    html: '<p>Hi <img src="cid:logo@acme"></p>',
-    attachments: [
-      { content: new Uint8Array([1, 2, 3]), filename: "logo.png", type: "image/png", disposition: "inline", contentId: "logo@acme" },
-      { content: "a,b", filename: "r.csv", type: "text/csv", disposition: "attachment" },
-    ],
-    inReplyTo: "<prev@customer.org>",
-  });
+  const result = await sendEmail({ DB, EMAIL, RELAY_FETCH }, { ...richMail });
   assert.equal(request.url, "https://api.smtp2go.com/v3/email/send");
   assert.equal(request.init.headers["X-Smtp2go-Api-Key"], "api-KEY123");
   assert.equal(request.body.api_key, undefined);
@@ -355,21 +343,107 @@ test("sendEmail goes through the SMTP2GO API when Settings choose an API key", a
   assert.equal(headers["In-Reply-To"], "<prev@customer.org>");
 });
 
-test("SMTP2GO errors are reported", async () => {
-  const message = { from: { address: "a@acme.com" }, to: ["b@c.org"], subject: "s", text: "t", headers: {} };
+test("migration 0041 carries an SMTP2GO key saved by 0040 over", (t) => {
+  const db = new DatabaseSync(":memory:");
+  t.after(() => db.close());
+  const files = readdirSync("migrations").filter((file) => file.endsWith(".sql")).sort();
+  for (const file of files.filter((file) => file < "0041")) db.exec(readFileSync(`migrations/${file}`, "utf8"));
+  db.exec("UPDATE global_settings SET send_method = 'smtp', smtp_transport = 'smtp2go_api', smtp2go_api_key = 'k' WHERE id = 1");
+  for (const file of files.filter((file) => file >= "0041")) db.exec(readFileSync(`migrations/${file}`, "utf8"));
+  assert.deepEqual({ ...db.prepare("SELECT relay_auth, relay_provider, relay_api_key FROM global_settings").get() },
+    { relay_auth: "api_key", relay_provider: "smtp2go", relay_api_key: "k" });
+});
+
+const richMail = {
+  from: { address: "help@acme.com", name: "Acme Support" },
+  to: ["jane@customer.org"],
+  cc: ["Bob <bob@customer.org>"],
+  bcc: ["audit@acme.com"],
+  subject: "Re: Order",
+  text: "Hello",
+  html: '<p>Hi <img src="cid:logo@acme"></p>',
+  replyTo: "support@acme.com",
+  attachments: [
+    { content: new Uint8Array([1, 2, 3]), filename: "logo.png", type: "image/png", disposition: "inline", contentId: "logo@acme" },
+    { content: "a,b", filename: "r.csv", type: "text/csv", disposition: "attachment" },
+  ],
+  inReplyTo: "<prev@customer.org>",
+};
+const apiMessage = {
+  ...richMail,
+  messageId: "<id@acme.com>",
+  headers: { "In-Reply-To": "<prev@customer.org>" },
+};
+
+test("Postmark request carries the token, recipients, headers and inline images", () => {
+  const { url, init } = buildApiRequest({ provider: "postmark", apiKey: "pm" }, apiMessage);
+  const body = JSON.parse(init.body);
+  assert.equal(url, "https://api.postmarkapp.com/email");
+  assert.equal(init.headers["X-Postmark-Server-Token"], "pm");
+  assert.equal(body.Bcc, "audit@acme.com");
+  assert.equal(body.ReplyTo, "support@acme.com");
+  assert.deepEqual(body.Headers[0], { Name: "Message-ID", Value: "<id@acme.com>" });
+  assert.equal(body.Attachments[0].ContentID, "cid:logo@acme");
+  assert.equal(body.Attachments[1].ContentID, undefined);
+});
+
+test("SendGrid request uses bare addresses and inline content ids", () => {
+  const { url, init } = buildApiRequest({ provider: "sendgrid", apiKey: "sg" }, apiMessage);
+  const body = JSON.parse(init.body);
+  assert.equal(url, "https://api.sendgrid.com/v3/mail/send");
+  assert.equal(init.headers.Authorization, "Bearer sg");
+  assert.deepEqual(body.personalizations[0].cc, [{ email: "bob@customer.org" }]);
+  assert.deepEqual(body.personalizations[0].bcc, [{ email: "audit@acme.com" }]);
+  assert.deepEqual(body.from, { email: "help@acme.com", name: "Acme Support" });
+  assert.equal(body.attachments[0].content_id, "logo@acme");
+  assert.equal(body.attachments[0].disposition, "inline");
+  assert.equal(body.headers["Message-ID"], "<id@acme.com>");
+});
+
+test("Resend and Brevo requests", () => {
+  const resend = buildApiRequest({ provider: "resend", apiKey: "re" }, apiMessage);
+  const rb = JSON.parse(resend.init.body);
+  assert.equal(resend.url, "https://api.resend.com/emails");
+  assert.equal(resend.init.headers.Authorization, "Bearer re");
+  assert.equal(rb.reply_to, "support@acme.com");
+  assert.equal(rb.attachments[0].content_id, "logo@acme");
+  const brevo = buildApiRequest({ provider: "brevo", apiKey: "bv" }, apiMessage);
+  const bb = JSON.parse(brevo.init.body);
+  assert.equal(brevo.url, "https://api.brevo.com/v3/smtp/email");
+  assert.equal(brevo.init.headers["api-key"], "bv");
+  assert.deepEqual(bb.bcc, [{ email: "audit@acme.com" }]);
+  assert.equal(bb.attachment.length, 2);
+});
+
+test("Mailgun sends Mailroom's own MIME with every recipient in the envelope", async () => {
+  const { url, init } = buildApiRequest({ provider: "mailgun", apiKey: "mg", domain: "mg.acme.com", region: "eu" }, apiMessage);
+  assert.equal(url, "https://api.eu.mailgun.net/v3/mg.acme.com/messages.mime");
+  assert.equal(init.headers.Authorization, `Basic ${btoa("api:mg")}`);
+  assert.equal(init.body.get("to"), "jane@customer.org,bob@customer.org,audit@acme.com");
+  const mime = await init.body.get("message").text();
+  assert.match(mime, /Message-ID: <id@acme\.com>/);
+  assert.doesNotMatch(mime, /audit@acme\.com/);
+});
+
+test("relay API errors are reported", async () => {
+  const message = { from: { address: "a@acme.com" }, to: ["b@c.org"], subject: "s", text: "t", messageId: "<m@acme.com>", headers: {} };
+  const reply = (body, status = 200) => async () => new Response(JSON.stringify(body), { status });
+  await assert.rejects(sendViaApi({ provider: "smtp2go", apiKey: "k" }, message, reply({}, 401)), /SMTP2GO rejected the API key/);
   await assert.rejects(
-    smtp2goSend("k", message, async () => new Response("{}", { status: 401 })),
-    /rejected the API key/,
+    sendViaApi({ provider: "smtp2go", apiKey: "k" }, message, reply({ data: { error: "Sender not verified" } }, 400)),
+    /SMTP2GO didn't send the email: Sender not verified/,
   );
   await assert.rejects(
-    smtp2goSend("k", message, async () =>
-      new Response(JSON.stringify({ data: { error: "Sender not verified", error_code: "E_ApiResponseCodes.NON_VALIDATED_SENDER" } }), { status: 400 })),
-    /Sender not verified \(E_ApiResponseCodes\.NON_VALIDATED_SENDER\)/,
-  );
-  await assert.rejects(
-    smtp2goSend("k", message, async () =>
-      new Response(JSON.stringify({ data: { succeeded: 0, failed: 1, failures: ["b@c.org"] } }))),
+    sendViaApi({ provider: "smtp2go", apiKey: "k" }, message, reply({ data: { succeeded: 0, failed: 1, failures: ["b@c.org"] } })),
     /didn't send the email: b@c\.org/,
   );
-  assert.equal(smtp2goPayload(message).html_body, undefined);
+  await assert.rejects(
+    sendViaApi({ provider: "sendgrid", apiKey: "k" }, message, reply({ errors: [{ message: "The from address does not match a verified Sender Identity" }] }, 403)),
+    /SendGrid rejected the API key: The from address/,
+  );
+  await assert.rejects(
+    sendViaApi({ provider: "postmark", apiKey: "k" }, message, reply({ ErrorCode: 300, Message: "Invalid email request" }, 422)),
+    /Postmark didn't send the email: Invalid email request/,
+  );
+  await sendViaApi({ provider: "resend", apiKey: "k" }, message, reply({ id: "x" }));
 });
