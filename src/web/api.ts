@@ -591,16 +591,28 @@ export const deleteThreadNote = (threadId: number, noteId: number) =>
 
 export const fetchSendingSettings = () => request<SendingSettings>("/settings/sending");
 
-export const updateSendingSettings = (input: SendingSettingsInput) =>
-  request<{ ok: true }>("/settings/sending", {
+/** Passwords and API keys only leave the browser over HTTPS (or to a local dev server). */
+function requireSecureOrigin() {
+  const { protocol, hostname } = window.location;
+  if (protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(hostname)) {
+    throw new Error("Open Mailroom over HTTPS to change sending settings.");
+  }
+}
+
+export const updateSendingSettings = async (input: SendingSettingsInput) => {
+  requireSecureOrigin();
+  return request<{ ok: true }>("/settings/sending", {
     method: "PUT",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
+};
 
-export const testSmtpRelay = (input: SendingSettingsInput & { to?: string; from_mailbox_id?: number }) =>
-  request<{ ok: true; sent: boolean }>("/settings/sending/test", {
+export const testSmtpRelay = async (input: SendingSettingsInput & { to?: string; from_mailbox_id?: number }) => {
+  requireSecureOrigin();
+  return request<{ ok: true; sent: boolean }>("/settings/sending/test", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(input),
   });
+};

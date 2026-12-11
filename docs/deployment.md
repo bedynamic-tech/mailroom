@@ -202,6 +202,17 @@ separately.
 client immediately. `MCP_DAILY_SEND_LIMIT` (default 100) caps MCP sends per
 Access identity per UTC day.
 
+## Saved credential encryption
+
+Passwords and API keys saved in **Settings → Sending** are encrypted with
+AES-256-GCM before they reach D1. The key is the `SETTINGS_ENCRYPTION_KEY`
+Worker Secret. The deploy script creates it (32 random bytes, base64) on the
+first deploy that lacks it, the same way it creates the VAPID keys, and never
+replaces it afterward. If you delete or change it, saved relay credentials can
+no longer be read and must be entered again. Deploying by hand without the
+script? Add it yourself: `openssl rand -base64 32 | npx wrangler secret put
+SETTINGS_ENCRYPTION_KEY`.
+
 ## Optional: browser notifications
 
 In **Settings → General**, enable browser notifications and grant permission in

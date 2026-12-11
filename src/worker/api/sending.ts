@@ -12,7 +12,8 @@ import {
   type SendingSettingsInput,
 } from "../../shared/sending.ts";
 import { isEmailAddress } from "../../shared/recipients.ts";
-import { checkSmtpRelay, sendViaRelayApi, sendViaSmtp, type OutgoingEmail } from "../email/send.ts";
+import { checkSmtpRelay, encryptLegacySecrets, sendViaRelayApi, sendViaSmtp, type OutgoingEmail } from "../email/send.ts";
+import { decryptSecret, encryptSecret, MissingEncryptionKeyError, type SecretsEnv } from "../secrets.ts";
 import { PROVIDER_NAMES, type Fetch, type RelayApiConfig } from "../email/relay-api.ts";
 import type { SmtpConfig, SmtpConnect } from "../email/smtp.ts";
 
@@ -22,6 +23,7 @@ type SendingEnv = {
     EMAIL?: unknown;
     SMTP_CONNECT?: SmtpConnect;
     RELAY_FETCH?: Fetch;
+    SETTINGS_ENCRYPTION_KEY?: string;
   };
 };
 
@@ -31,6 +33,20 @@ type SendingEnv = {
  * reads only say whether one is saved.
  */
 export const sendingApi = new Hono<SendingEnv>();
+
+const LOCAL_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+// Passwords and API keys are only accepted over HTTPS (local development aside),
+// so they are never carried in plain text between the browser and Mailroom.
+sendingApi.use("*", async (c, next) => {
+  if (c.req.method !== "GET") {
+    const url = new URL(c.req.url);
+    if (url.protocol !== "https:" && !LOCAL_HOSTS.has(url.hostname)) {
+      return c.json({ error: "Sending settings can only be changed over HTTPS." }, 400);
+    }
+  }
+  await next();
+});
 
 interface StoredSending {
   send_method: string | null;
@@ -56,6 +72,10 @@ async function stored(db: D1Database): Promise<StoredSending | null> {
 
 sendingApi.get("/", async (c) => {
   const row = await stored(c.env.DB);
+  if (row) await encryptLegacySecrets(c.env, c.env.DB, row);
+  const apiKey = row?.relay_api_key
+    ? await decryptSecret(c.env, "relay_api_key", row.relay_api_key).catch(() => null)
+    : null;
   const security = isSmtpSecurity(row?.smtp_security) ? row.smtp_security : "starttls";
   const result: SendingSettings = {
     method: isSendMethod(row?.send_method) ? row.send_method : "cloudflare",
@@ -70,7 +90,7 @@ sendingApi.get("/", async (c) => {
     api: {
       provider: isApiProvider(row?.relay_provider) ? row.relay_provider : "smtp2go",
       api_key_set: Boolean(row?.relay_api_key),
-      key_hint: row?.relay_api_key && row.relay_api_key.length >= 12 ? row.relay_api_key.slice(-4) : null,
+      key_hint: apiKey && apiKey.length >= 12 ? apiKey.slice(-4) : null,
       domain: row?.relay_api_domain ?? "",
       region: row?.relay_api_region === "eu" ? "eu" : "us",
     },
@@ -81,19 +101,20 @@ sendingApi.get("/", async (c) => {
 
 /** Resolves typed SMTP fields, falling back to the saved password when none was typed. */
 async function resolveSmtp(
-  db: D1Database,
+  env: SecretsEnv & { DB: D1Database },
   body: Partial<SendingSettingsInput> | null,
 ): Promise<SmtpConfig | { error: string }> {
   const fields = validateSmtpFields(body ?? {});
   if ("error" in fields) return fields;
-  const password = fields.password ?? (await stored(db))?.smtp_password ?? null;
+  const saved = fields.password === null ? (await stored(env.DB))?.smtp_password ?? null : null;
+  const password = fields.password ?? (saved ? await decryptSecret(env, "smtp_password", saved) : null);
   if (!password) return { error: "Enter the SMTP password" };
   return { host: fields.host, port: fields.port, security: fields.security, username: fields.username, password };
 }
 
 /** Resolves typed API fields; the saved key is reused only for the same provider. */
 async function resolveApi(
-  db: D1Database,
+  env: SecretsEnv & { DB: D1Database },
   body: Partial<SendingSettingsInput> | null,
 ): Promise<RelayApiConfig | { error: string }> {
   if (!isApiProvider(body?.provider)) return { error: "Choose your relay provider" };
@@ -102,8 +123,10 @@ async function resolveApi(
   if (typed !== null && typeof typed !== "string") return typed;
   let apiKey = typed;
   if (apiKey === null) {
-    const saved = await stored(db);
-    if (saved?.relay_provider === provider) apiKey = saved.relay_api_key;
+    const saved = await stored(env.DB);
+    if (saved?.relay_provider === provider && saved.relay_api_key) {
+      apiKey = await decryptSecret(env, "relay_api_key", saved.relay_api_key);
+    }
   }
   if (!apiKey) return { error: `Enter your ${PROVIDER_NAMES[provider]} API key` };
   if (provider !== "mailgun") return { provider, apiKey };
@@ -114,12 +137,15 @@ async function resolveApi(
 
 type Resolved = { kind: "smtp"; config: SmtpConfig } | { kind: "api"; config: RelayApiConfig } | { error: string };
 
-async function resolveRelay(db: D1Database, body: Partial<SendingSettingsInput> | null): Promise<Resolved> {
+async function resolveRelay(
+  env: SecretsEnv & { DB: D1Database },
+  body: Partial<SendingSettingsInput> | null,
+): Promise<Resolved> {
   if (body?.auth === "api_key") {
-    const config = await resolveApi(db, body);
+    const config = await resolveApi(env, body);
     return "error" in config ? config : { kind: "api", config };
   }
-  const config = await resolveSmtp(db, body);
+  const config = await resolveSmtp(env, body);
   return "error" in config ? config : { kind: "smtp", config };
 }
 
@@ -145,8 +171,11 @@ sendingApi.put("/", async (c) => {
     return c.json({ ok: true });
   }
 
-  const relay = await resolveRelay(c.env.DB, body);
+  const relay = await resolveRelay(c.env, body).catch((error: unknown) => ({
+    error: error instanceof Error ? error.message : "Couldn't read the saved settings",
+  }));
   if ("error" in relay) return c.json({ error: relay.error }, 400);
+  if (!c.env.SETTINGS_ENCRYPTION_KEY) return c.json({ error: new MissingEncryptionKeyError().message }, 503);
   if (relay.kind === "api") {
     await c.env.DB.prepare(
       `UPDATE global_settings
@@ -155,7 +184,12 @@ sendingApi.put("/", async (c) => {
            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
        WHERE id = 1`,
     )
-      .bind(relay.config.provider, relay.config.apiKey, relay.config.domain ?? null, relay.config.region ?? null)
+      .bind(
+        relay.config.provider,
+        await encryptSecret(c.env, "relay_api_key", relay.config.apiKey),
+        relay.config.domain ?? null,
+        relay.config.region ?? null,
+      )
       .run();
     return c.json({ ok: true });
   }
@@ -167,7 +201,13 @@ sendingApi.put("/", async (c) => {
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
      WHERE id = 1`,
   )
-    .bind(config.host, config.port, config.security, config.username, config.password)
+    .bind(
+      config.host,
+      config.port,
+      config.security,
+      config.username,
+      await encryptSecret(c.env, "smtp_password", config.password),
+    )
     .run();
   return c.json({ ok: true });
 });
@@ -180,7 +220,9 @@ sendingApi.post("/test", async (c) => {
   const body = await c.req
     .json<Partial<SendingSettingsInput> & { to?: unknown; from_mailbox_id?: unknown }>()
     .catch(() => null);
-  const relay = await resolveRelay(c.env.DB, body);
+  const relay = await resolveRelay(c.env, body).catch((error: unknown) => ({
+    error: error instanceof Error ? error.message : "Couldn't read the saved settings",
+  }));
   if ("error" in relay) return c.json({ error: relay.error }, 400);
 
   const to = typeof body?.to === "string" ? body.to.trim() : "";

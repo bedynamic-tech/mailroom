@@ -447,3 +447,33 @@ test("relay API errors are reported", async () => {
   );
   await sendViaApi({ provider: "resend", apiKey: "k" }, message, reply({ id: "x" }));
 });
+
+const encryptionEnv = { SETTINGS_ENCRYPTION_KEY: Buffer.alloc(32, 7).toString("base64") };
+
+test("saved secrets are AES-GCM encrypted and bound to their column", async () => {
+  const { encryptSecret, decryptSecret, isEncrypted } = await import("../src/worker/secrets.ts");
+  const sealed = await encryptSecret(encryptionEnv, "relay_api_key", "api-SECRET");
+  assert.ok(isEncrypted(sealed));
+  assert.doesNotMatch(sealed, /SECRET/);
+  assert.notEqual(sealed, await encryptSecret(encryptionEnv, "relay_api_key", "api-SECRET"));
+  assert.equal(await decryptSecret(encryptionEnv, "relay_api_key", sealed), "api-SECRET");
+  await assert.rejects(decryptSecret(encryptionEnv, "smtp_password", sealed), /can't be decrypted/);
+  await assert.rejects(
+    decryptSecret({ SETTINGS_ENCRYPTION_KEY: Buffer.alloc(32, 8).toString("base64") }, "relay_api_key", sealed),
+    /can't be decrypted/,
+  );
+  await assert.rejects(encryptSecret({}, "smtp_password", "x"), /SETTINGS_ENCRYPTION_KEY/);
+  assert.equal(await decryptSecret({}, "smtp_password", "legacy-plain"), "legacy-plain");
+});
+
+test("a plain-text secret saved earlier is encrypted in place when the relay loads", async (t) => {
+  const { db, DB } = settingsDb(t);
+  db.exec(`UPDATE global_settings SET send_method = 'smtp', relay_auth = 'api_key', relay_provider = 'resend',
+    relay_api_key = 're_plainKEY' WHERE id = 1`);
+  const { loadRelay } = await import("../src/worker/email/send.ts");
+  const relay = await loadRelay({ DB, ...encryptionEnv });
+  assert.equal(relay.config.apiKey, "re_plainKEY");
+  const stored = db.prepare("SELECT relay_api_key FROM global_settings").get().relay_api_key;
+  assert.match(stored, /^enc:v1:/);
+  assert.equal((await loadRelay({ DB, ...encryptionEnv })).config.apiKey, "re_plainKEY");
+});

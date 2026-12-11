@@ -16,7 +16,10 @@ const keyNames = ["VAPID_PUBLIC_KEY", "VAPID_PRIVATE_JWK"];
 const allNames = [...keyNames, "VAPID_SUBJECT"];
 const json = value => ({ status: 0, stdout: JSON.stringify(value), stderr: "" });
 
-function fixture({ names = [], listed, user = { loggedIn: true, email: "owner@example.com" }, deployStatus = 0, deployError } = {}) {
+const settingsKey = "SETTINGS_ENCRYPTION_KEY";
+
+function fixture({ names: listedNames = [], settingsKeySet = true, listed, user = { loggedIn: true, email: "owner@example.com" }, deployStatus = 0, deployError } = {}) {
+  const names = settingsKeySet ? [...listedNames, settingsKey] : listedNames;
   const calls = [];
   const messages = [];
   let uploaded;
@@ -204,4 +207,14 @@ test("failed uploads and command errors also remove their private-key files", as
     assert.ok(f.file);
     assert.equal(existsSync(f.file), false);
   }
+});
+
+test("a missing settings encryption key is created once and never rotated", async () => {
+  const f = fixture({ names: allNames, settingsKeySet: false });
+  await f.deploy();
+  assert.deepEqual(Object.keys(f.uploaded), [settingsKey]);
+  assert.equal(Buffer.from(f.uploaded[settingsKey], "base64").length, 32);
+  const again = fixture({ names: allNames });
+  await again.deploy();
+  assert.equal(again.uploaded, undefined);
 });
