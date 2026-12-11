@@ -7,6 +7,7 @@ import { buildMimeMessage, createMessageId, envelopeAddress } from "./mime.ts";
 import { smtpSend, type SmtpConfig, type SmtpConnect } from "./smtp.ts";
 import { sendViaApi, type RelayApiConfig } from "./relay-api.ts";
 import { isApiProvider } from "../../shared/sending.ts";
+import { decryptSecret, encryptSecret, isEncrypted, type SecretsEnv } from "../secrets.ts";
 import { isSmtpSecurity } from "../../shared/sending.ts";
 
 /** Matches the `attachments` entries accepted by the send_email binding. */
@@ -76,7 +77,7 @@ export interface SendResult {
 }
 
 /** Read for the sending method; without a DB mail goes through Cloudflare. */
-type SendEnv = SendEmailEnv & { DB?: D1Database };
+type SendEnv = SendEmailEnv & SecretsEnv & { DB?: D1Database };
 
 export async function sendEmail(env: SendEnv, mail: OutgoingEmail): Promise<SendResult> {
   const headers: Record<string, string> = {};
@@ -115,7 +116,7 @@ export async function sendEmail(env: SendEnv, mail: OutgoingEmail): Promise<Send
 export type Relay = { kind: "smtp"; config: SmtpConfig } | { kind: "api"; config: RelayApiConfig };
 
 /** The saved relay when Settings chooses one, otherwise null (Cloudflare). */
-export async function loadRelay(env: { DB?: D1Database }): Promise<Relay | null> {
+export async function loadRelay(env: SecretsEnv & { DB?: D1Database }): Promise<Relay | null> {
   if (!env.DB) return null;
   const row = await env.DB.prepare(
     `SELECT send_method, relay_auth, smtp_host, smtp_port, smtp_security, smtp_username, smtp_password,
@@ -135,6 +136,7 @@ export async function loadRelay(env: { DB?: D1Database }): Promise<Relay | null>
     relay_api_region: string | null;
   }>();
   if (row?.send_method !== "smtp") return null;
+  await encryptLegacySecrets(env, env.DB, row);
   if (row.relay_auth === "api_key") {
     if (!isApiProvider(row.relay_provider) || !row.relay_api_key) {
       throw new Error("The relay API key is missing. Add it in Settings > Sending.");
@@ -146,7 +148,7 @@ export async function loadRelay(env: { DB?: D1Database }): Promise<Relay | null>
       kind: "api",
       config: {
         provider: row.relay_provider,
-        apiKey: row.relay_api_key,
+        apiKey: await decryptSecret(env, "relay_api_key", row.relay_api_key),
         domain: row.relay_api_domain ?? undefined,
         region: row.relay_api_region === "eu" ? "eu" : "us",
       },
@@ -162,13 +164,36 @@ export async function loadRelay(env: { DB?: D1Database }): Promise<Relay | null>
       port: Number(row.smtp_port),
       security: row.smtp_security,
       username: row.smtp_username ?? "",
-      password: row.smtp_password ?? "",
+      password: row.smtp_password ? await decryptSecret(env, "smtp_password", row.smtp_password) : "",
     },
   };
 }
 
 /** The saved SMTP login relay, or null when Settings choose anything else. */
-export async function loadSmtpRelay(env: { DB?: D1Database }): Promise<SmtpConfig | null> {
+/**
+ * Encrypts a password or API key saved before Settings encrypted them, so it
+ * stops sitting in the database as plain text. Needs the encryption key;
+ * without one the value is left alone and still works.
+ */
+export async function encryptLegacySecrets(
+  env: SecretsEnv,
+  db: D1Database,
+  row: { smtp_password: string | null; relay_api_key: string | null },
+): Promise<void> {
+  if (!env.SETTINGS_ENCRYPTION_KEY) return;
+  for (const column of ["smtp_password", "relay_api_key"] as const) {
+    const value = row[column];
+    if (!value || isEncrypted(value)) continue;
+    const sealed = await encryptSecret(env, column, value);
+    // Only replace the exact plain value read, in case it changed meanwhile.
+    await db.prepare(`UPDATE global_settings SET ${column} = ? WHERE id = 1 AND ${column} = ?`)
+      .bind(sealed, value)
+      .run();
+    row[column] = sealed;
+  }
+}
+
+export async function loadSmtpRelay(env: SecretsEnv & { DB?: D1Database }): Promise<SmtpConfig | null> {
   const relay = await loadRelay(env);
   return relay?.kind === "smtp" ? relay.config : null;
 }

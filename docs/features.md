@@ -113,8 +113,11 @@ A detailed tour of everything Mailroom + does. For a quick overview, see the [RE
   Inbox's own address, so the relay must allow those domains. **Check
   sign-in** tests the details without sending, and **Send test** sends a short
   email from an Inbox you choose; both use the details as typed, before you
-  save. The password is stored in your database and never sent back to the
-  browser. Mailroom writes each email's Message-ID itself, so replies thread
+  save. The password is encrypted (AES-256-GCM) before it is stored, with a
+  SETTINGS_ENCRYPTION_KEY Worker secret that each deployment creates once, and
+  is never sent back to the browser. Credentials only travel over HTTPS (the
+  app and server refuse plain HTTP), relay sign-in happens only after TLS is up,
+  and API keys go to providers over HTTPS. Mailroom writes each email's Message-ID itself, so replies thread
   as before, and the sender address is the Inbox, so bounce notices come back
   to the Inbox and show on the message. Saving a different option or
   authentication mode clears the previous configuration, passwords and keys

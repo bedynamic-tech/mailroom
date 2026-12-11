@@ -240,22 +240,11 @@ function SendingSetting() {
                     </Select>
                   </Field>
                   <Field id="relay-api-key" label={provider.keyLabel}>
-                    {/* A text field, masked with CSS, so password managers don't fill a saved login password in. */}
-                    <Input
+                    <SecretInput
                       id="relay-api-key"
-                      type="text"
                       value={form.apiKey}
-                      onChange={(event) => update({ apiKey: event.target.value })}
+                      onChange={(value) => update({ apiKey: value })}
                       placeholder={apiKeySet ? `Saved key ending in ${settings.data?.api.key_hint ?? "..."}. Type to replace it.` : ""}
-                      autoComplete="off"
-                      autoCorrect="off"
-                      autoCapitalize="off"
-                      spellCheck={false}
-                      data-1p-ignore=""
-                      data-lpignore="true"
-                      data-bwignore=""
-                      data-form-type="other"
-                      className="[-webkit-text-security:disc]"
                       disabled={loading}
                     />
                   </Field>
@@ -354,16 +343,11 @@ function SendingSetting() {
                     />
                   </Field>
                   <Field id="smtp-password" label="Password">
-                    <Input
+                    <SecretInput
                       id="smtp-password"
-                      type="password"
                       value={form.password}
-                      onChange={(event) => update({ password: event.target.value })}
+                      onChange={(value) => update({ password: value })}
                       placeholder={passwordSet ? "Saved. Type to replace it." : ""}
-                      autoComplete="new-password"
-                      data-1p-ignore=""
-                      data-lpignore="true"
-                      data-bwignore=""
                       disabled={loading}
                     />
                   </Field>
@@ -468,5 +452,39 @@ function Field(props: { id: string; label: string; className?: string; children:
       </label>
       {props.children}
     </div>
+  );
+}
+
+/**
+ * A masked field for a password or API key. It starts read-only and unlocks
+ * on focus, so browsers and password managers don't fill a saved login in.
+ */
+function SecretInput(props: {
+  id: string;
+  value: string;
+  onChange: (value: string) => void;
+  placeholder: string;
+  disabled: boolean;
+}) {
+  const [unlocked, setUnlocked] = useState(false);
+  return (
+    <Input
+      id={props.id}
+      type="password"
+      value={props.value}
+      onChange={(event) => props.onChange(event.target.value)}
+      onFocus={() => setUnlocked(true)}
+      readOnly={!unlocked}
+      placeholder={props.placeholder}
+      autoComplete="new-password"
+      autoCorrect="off"
+      autoCapitalize="off"
+      spellCheck={false}
+      data-1p-ignore=""
+      data-lpignore="true"
+      data-bwignore=""
+      data-form-type="other"
+      disabled={props.disabled}
+    />
   );
 }

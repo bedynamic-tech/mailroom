@@ -30,4 +30,6 @@ interface Env {
   VAPID_PUBLIC_KEY?: string;
   VAPID_PRIVATE_JWK?: string;
   VAPID_SUBJECT?: string;
+  /** Base64 AES-256 key for passwords and API keys saved in Settings; created by scripts/deploy.mjs. */
+  SETTINGS_ENCRYPTION_KEY?: string;
 }

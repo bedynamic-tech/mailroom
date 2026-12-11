@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -10,6 +10,8 @@ import { stripVTControlCharacters } from "node:util";
 const publicKeyName = "VAPID_PUBLIC_KEY";
 const privateKeyName = "VAPID_PRIVATE_JWK";
 const subjectName = "VAPID_SUBJECT";
+/** Encrypts passwords and API keys saved in Settings (see src/worker/secrets.ts). */
+const settingsKeyName = "SETTINGS_ENCRYPTION_KEY";
 
 function runWrangler(args, { inherit = false } = {}) {
   const require = createRequire(import.meta.url);
@@ -87,6 +89,11 @@ export async function deployWithVapid({ config, run = runWrangler, env = process
     additions[subjectName] = validateSubject(subject);
   }
   if (!hasPublic) Object.assign(additions, generateKeys());
+  // Created once and never rotated here: saved passwords and API keys can only be read with it.
+  if (!configured.has(settingsKeyName)) {
+    additions[settingsKeyName] = randomBytes(32).toString("base64");
+    log("Creating the key that encrypts saved passwords and API keys.");
+  }
 
   let temporaryDirectory;
   try {
