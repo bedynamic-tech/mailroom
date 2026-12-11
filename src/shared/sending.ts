@@ -1,6 +1,6 @@
 /** Settings for how outbound mail is sent, shared by the API and the web app. */
 
-export type SendMethod = "cloudflare" | "smtp";
+export type SendMethod = "cloudflare" | "smtp" | "smtp2go";
 export type SmtpSecurity = "tls" | "starttls";
 
 export interface SendingSettings {
@@ -12,6 +12,10 @@ export interface SendingSettings {
     username: string;
     /** Whether a password is saved. The password itself is never sent to the browser. */
     password_set: boolean;
+  };
+  smtp2go: {
+    /** Whether an API key is saved. The key itself is never sent to the browser. */
+    api_key_set: boolean;
   };
   /** Whether this deployment has the Cloudflare Email Sending binding. */
   cloudflare_available: boolean;
@@ -25,6 +29,8 @@ export interface SendingSettingsInput {
   username?: string;
   /** Leave empty to keep the saved password. */
   password?: string;
+  /** SMTP2GO API key. Leave empty to keep the saved key. */
+  api_key?: string;
 }
 
 export const DEFAULT_SMTP_PORT: Record<SmtpSecurity, number> = { tls: 465, starttls: 587 };
@@ -32,7 +38,7 @@ export const DEFAULT_SMTP_PORT: Record<SmtpSecurity, number> = { tls: 465, start
 const HOST_PATTERN = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
 
 export function isSendMethod(value: unknown): value is SendMethod {
-  return value === "cloudflare" || value === "smtp";
+  return value === "cloudflare" || value === "smtp" || value === "smtp2go";
 }
 
 export function isSmtpSecurity(value: unknown): value is SmtpSecurity {
@@ -67,4 +73,12 @@ export function validateSmtpFields(input: Partial<SendingSettingsInput>): ValidS
     return { error: "That password can't be used" };
   }
   return { host: host.toLowerCase(), port, security: input.security, username, password };
+}
+
+/** Checks a typed SMTP2GO API key. Null means "keep the saved one". */
+export function validateApiKey(value: unknown): string | null | { error: string } {
+  if (typeof value !== "string" || value.trim() === "") return null;
+  const key = value.trim();
+  if (key.length > 200 || !/^[\x21-\x7e]+$/.test(key)) return { error: "That API key can't be used" };
+  return key;
 }

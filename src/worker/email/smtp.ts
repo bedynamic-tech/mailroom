@@ -20,6 +20,8 @@ export interface SmtpConfig {
 
 /** The subset of a Workers Socket the client uses. */
 export interface SmtpSocket {
+  /** Resolves once the TCP connection (and TLS, for implicit TLS) is up. */
+  opened?: Promise<unknown>;
   readable: ReadableStream<Uint8Array>;
   writable: WritableStream<Uint8Array>;
   startTls(): SmtpSocket;
@@ -48,6 +50,9 @@ export class SmtpError extends Error {
 }
 
 const TIMEOUT_MS = 30_000;
+const RETRY_DELAY_MS = 750;
+
+type Stage = "connect" | "greeting" | "tls" | "session";
 const encoder = new TextEncoder();
 
 interface Reply {
@@ -62,8 +67,8 @@ class Connection {
   private decoder = new TextDecoder();
 
   socket: SmtpSocket;
-  /** Set once STARTTLS has been accepted, so a later failure can be explained. */
-  upgraded = false;
+  /** What the client was doing, so a network error can say where it happened. */
+  stage: Stage = "connect";
 
   constructor(socket: SmtpSocket) {
     this.socket = socket;
@@ -77,7 +82,6 @@ class Connection {
     // No options: Workers rejects expectedServerHostname here, and the
     // certificate is already checked against the host given to connect().
     this.socket = this.socket.startTls();
-    this.upgraded = true;
     this.reader = this.socket.readable.getReader();
     this.writer = this.socket.writable.getWriter();
     this.buffer = "";
@@ -168,12 +172,13 @@ function authMechanisms(caps: string[]): string[] {
   return line ? line.slice(5).split(/\s+/) : [];
 }
 
-async function withTimeout<T>(work: Promise<T>, onTimeout: () => void): Promise<T> {
+async function withTimeout<T>(work: Promise<T>, onTimeout: () => void, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
+      // Reject before closing, so the read that closing cancels can't win the race.
+      reject(new SmtpError(`${what} did not answer within ${TIMEOUT_MS / 1000} seconds`));
       onTimeout();
-      reject(new SmtpError("The SMTP server did not answer in time"));
     }, TIMEOUT_MS);
   });
   try {
@@ -183,41 +188,98 @@ async function withTimeout<T>(work: Promise<T>, onTimeout: () => void): Promise<
   }
 }
 
+function networkError(stage: Stage, config: SmtpConfig, error: unknown): SmtpError {
+  const message = (error instanceof Error ? error.message : String(error)).replace(/\.$/, "");
+  const where = `${config.host}:${config.port}`;
+  switch (stage) {
+    case "connect":
+      return new SmtpError(
+        config.security === "tls"
+          ? `Couldn't open a TLS connection to ${where}: ${message}. Check the host, the port and that the port expects TLS.`
+          : `Couldn't connect to ${where}: ${message}. Check the host and port.`,
+      );
+    case "greeting":
+      return new SmtpError(
+        `${where} accepted the connection but closed it before greeting (${message}). ` +
+          (config.security === "tls"
+            ? "If this port expects STARTTLS, choose STARTTLS."
+            : "If this port expects TLS, choose TLS."),
+      );
+    case "tls":
+      return new SmtpError(`Starting TLS with ${where} failed: ${message}. Try TLS on port 465.`);
+    default:
+      return new SmtpError(`The connection to ${where} dropped: ${message}`);
+  }
+}
+
 /**
  * Connects, signs in and, when an envelope is given, sends it. Without an
- * envelope it only checks the connection and the credentials.
+ * envelope it only checks the connection and the credentials. A connection
+ * that fails before the server greets is tried once more, since nothing has
+ * been sent yet.
  */
 export async function smtpSend(
   connect: SmtpConnect,
   config: SmtpConfig,
   envelope?: SmtpEnvelope,
 ): Promise<void> {
-  const socket = connect(
-    { hostname: config.host, port: config.port },
-    { secureTransport: config.security === "tls" ? "on" : "starttls", allowHalfOpen: false },
-  );
-  const connection = new Connection(socket);
   try {
-    await withTimeout(converse(connection, config, envelope), () => {
-      void connection.close();
-    });
+    await attempt(connect, config, envelope);
+  } catch (error) {
+    if (!(error instanceof SmtpRetryable)) throw error;
+    console.warn("SMTP connection failed, retrying once", { host: config.host, port: config.port, error: error.message });
+    await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS));
+    try {
+      await attempt(connect, config, envelope);
+    } catch (retryError) {
+      throw retryError instanceof SmtpRetryable ? retryError.final : retryError;
+    }
+  }
+}
+
+/** A failure before the greeting, worth one more try. */
+class SmtpRetryable extends Error {
+  readonly final: SmtpError;
+  constructor(final: SmtpError) {
+    super(final.message);
+    this.final = final;
+  }
+}
+
+async function attempt(connect: SmtpConnect, config: SmtpConfig, envelope?: SmtpEnvelope): Promise<void> {
+  let connection: Connection | null = null;
+  try {
+    const socket = connect(
+      { hostname: config.host, port: config.port },
+      { secureTransport: config.security === "tls" ? "on" : "starttls", allowHalfOpen: false },
+    );
+    connection = new Connection(socket);
+    const active = connection;
+    await withTimeout(
+      (async () => {
+        if (socket.opened) await socket.opened;
+        active.stage = "greeting";
+        await converse(active, config, envelope);
+      })(),
+      () => void active.close(),
+      `${config.host}:${config.port}`,
+    );
   } catch (error) {
     if (error instanceof SmtpError) throw error;
-    const message = error instanceof Error ? error.message : String(error);
-    if (connection.upgraded) {
-      throw new SmtpError(
-        `Starting TLS with ${config.host}:${config.port} failed: ${message.replace(/\.$/, "")}. Try TLS on port 465.`,
-      );
-    }
-    throw new SmtpError(`Couldn't reach ${config.host}:${config.port}: ${message}`);
+    const stage = connection?.stage ?? "connect";
+    const wrapped = networkError(stage, config, error);
+    console.error("SMTP connection error", { host: config.host, port: config.port, stage, error: String(error) });
+    if (stage === "connect" || stage === "greeting") throw new SmtpRetryable(wrapped);
+    throw wrapped;
   } finally {
-    await connection.close();
+    await connection?.close();
   }
 }
 
 async function converse(connection: Connection, config: SmtpConfig, envelope?: SmtpEnvelope) {
   const helo = envelope?.from.split("@").pop() || "mailroom.local";
   await connection.expect([220], "GREETING");
+  connection.stage = "session";
   let hello = await connection.command(`EHLO ${helo}`, [250]);
 
   if (config.security === "starttls") {
@@ -225,8 +287,10 @@ async function converse(connection: Connection, config: SmtpConfig, envelope?: S
       throw new SmtpError("The SMTP server doesn't offer STARTTLS on this port. Try TLS on port 465.");
     }
     await connection.command("STARTTLS", [220]);
+    connection.stage = "tls";
     await connection.upgrade();
     hello = await connection.command(`EHLO ${helo}`, [250]);
+    connection.stage = "session";
   }
 
   if (config.username) {

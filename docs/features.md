@@ -118,6 +118,14 @@ A detailed tour of everything Mailroom + does. For a quick overview, see the [RE
   as before, and the sender address is the Inbox, so bounce notices come back
   to the Inbox and show on the message. Switching back to Cloudflare keeps the
   relay details for later.
+- **SMTP2GO API key.** Instead of an SMTP login, **Settings > Sending** can
+  send through SMTP2GO's HTTP API with an API key. It needs no SMTP
+  connection, so it avoids socket and port problems. Create a key in SMTP2GO
+  with permission to send email and verify your Inbox domains there. Replies,
+  Bcc, attachments and inline images all go through the API, and **Send test**
+  checks the key. Like the SMTP password, the key is never sent back to the
+  browser. SMTP connections that fail before the server answers are retried
+  once, and errors name the step that failed.
 - **Bounced address warnings.** When you add an address that has bounced
   before to To, Cc or Bcc, it turns red with a warning under the field, since
   sending to it again can hurt your sender reputation. Hover over it to see why
