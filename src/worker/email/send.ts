@@ -5,6 +5,7 @@
  */
 import { buildMimeMessage, createMessageId, envelopeAddress } from "./mime.ts";
 import { smtpSend, type SmtpConfig, type SmtpConnect } from "./smtp.ts";
+import { smtp2goSend } from "./smtp2go.ts";
 import { isSmtpSecurity } from "../../shared/sending.ts";
 
 /** Matches the `attachments` entries accepted by the send_email binding. */
@@ -47,6 +48,8 @@ export const FORWARD_HEADER = "X-Mailroom-Forward";
 export interface SendEmailEnv {
   /** Test hook: replaces Workers TCP sockets for the SMTP path. */
   SMTP_CONNECT?: SmtpConnect;
+  /** Test hook: replaces fetch for the SMTP2GO API path. */
+  SMTP2GO_FETCH?: (input: string, init: RequestInit) => Promise<Response>;
   EMAIL: {
     send(message: {
       from: string | { email: string; name?: string };
@@ -82,8 +85,9 @@ export async function sendEmail(env: SendEnv, mail: OutgoingEmail): Promise<Send
   if (mail.attemptId) headers["X-Mailroom-Attempt"] = mail.attemptId;
   if (mail.forwardedByRule !== undefined) headers[FORWARD_HEADER] = String(mail.forwardedByRule);
 
-  const smtp = await loadSmtpRelay(env);
-  if (smtp) return sendViaSmtp(env, smtp, mail, headers);
+  const relay = await loadRelay(env);
+  if (relay?.kind === "smtp") return sendViaSmtp(env, relay.config, mail, headers);
+  if (relay?.kind === "smtp2go") return sendViaSmtp2go(env, relay.apiKey, mail, headers);
 
   if (!env.EMAIL) throw new Error("Email sending isn't configured for this deployment");
   const result = await env.EMAIL.send({
@@ -107,31 +111,92 @@ export async function sendEmail(env: SendEnv, mail: OutgoingEmail): Promise<Send
   return { messageId };
 }
 
-/** The saved SMTP relay when Settings chooses SMTP, otherwise null (Cloudflare). */
-export async function loadSmtpRelay(env: { DB?: D1Database }): Promise<SmtpConfig | null> {
+export type Relay = { kind: "smtp"; config: SmtpConfig } | { kind: "smtp2go"; apiKey: string };
+
+/** The saved relay when Settings chooses one, otherwise null (Cloudflare). */
+export async function loadRelay(env: { DB?: D1Database }): Promise<Relay | null> {
   if (!env.DB) return null;
   const row = await env.DB.prepare(
-    `SELECT send_method, smtp_host, smtp_port, smtp_security, smtp_username, smtp_password
+    `SELECT send_method, smtp_transport, smtp_host, smtp_port, smtp_security, smtp_username, smtp_password,
+            smtp2go_api_key
      FROM global_settings WHERE id = 1`,
   ).first<{
     send_method: string | null;
+    smtp_transport: string | null;
     smtp_host: string | null;
     smtp_port: number | null;
     smtp_security: string | null;
     smtp_username: string | null;
     smtp_password: string | null;
+    smtp2go_api_key: string | null;
   }>();
   if (row?.send_method !== "smtp") return null;
+  if (row.smtp_transport === "smtp2go_api") {
+    if (!row.smtp2go_api_key) throw new Error("The SMTP2GO API key is missing. Add it in Settings > Sending.");
+    return { kind: "smtp2go", apiKey: row.smtp2go_api_key };
+  }
   if (!row.smtp_host || !row.smtp_port || !isSmtpSecurity(row.smtp_security)) {
     throw new Error("The SMTP relay isn't fully set up. Finish it in Settings > Sending.");
   }
   return {
-    host: row.smtp_host,
-    port: Number(row.smtp_port),
-    security: row.smtp_security,
-    username: row.smtp_username ?? "",
-    password: row.smtp_password ?? "",
+    kind: "smtp",
+    config: {
+      host: row.smtp_host,
+      port: Number(row.smtp_port),
+      security: row.smtp_security,
+      username: row.smtp_username ?? "",
+      password: row.smtp_password ?? "",
+    },
   };
+}
+
+/** The saved SMTP login relay, or null when Settings choose anything else. */
+export async function loadSmtpRelay(env: { DB?: D1Database }): Promise<SmtpConfig | null> {
+  const relay = await loadRelay(env);
+  return relay?.kind === "smtp" ? relay.config : null;
+}
+
+function checkedAddresses(mail: OutgoingEmail): { from: string; recipients: string[] } {
+  const recipients = [...mail.to, ...(mail.cc ?? []), ...(mail.bcc ?? [])].map(envelopeAddress);
+  const from = envelopeAddress(mail.from.address);
+  for (const address of [from, ...recipients]) {
+    if (!/^[^\s<>@]+@[^\s<>@]+$/.test(address)) throw new Error(`Invalid email address: ${address}`);
+  }
+  return { from, recipients };
+}
+
+/**
+ * Sends through the SMTP2GO API. The Message-ID Mailroom writes is passed as
+ * a custom header; replies also thread by References and subject.
+ */
+export async function sendViaSmtp2go(
+  env: Pick<SendEmailEnv, "SMTP2GO_FETCH">,
+  apiKey: string,
+  mail: OutgoingEmail,
+  headers: Record<string, string> = {},
+): Promise<SendResult> {
+  const { from } = checkedAddresses(mail);
+  const messageId = createMessageId(from);
+  await smtp2goSend(
+    apiKey,
+    {
+      from: mail.from,
+      to: mail.to,
+      cc: mail.cc,
+      bcc: mail.bcc,
+      subject: mail.subject,
+      text: mail.text,
+      html: mail.html,
+      attachments: mail.attachments,
+      headers: {
+        "Message-ID": messageId,
+        ...(mail.replyTo ? { "Reply-To": mail.replyTo } : {}),
+        ...headers,
+      },
+    },
+    env.SMTP2GO_FETCH,
+  );
+  return { messageId };
 }
 
 async function smtpConnect(env: Pick<SendEmailEnv, "SMTP_CONNECT">): Promise<SmtpConnect> {
@@ -152,11 +217,7 @@ export async function sendViaSmtp(
   mail: OutgoingEmail,
   headers: Record<string, string> = {},
 ): Promise<SendResult> {
-  const recipients = [...mail.to, ...(mail.cc ?? []), ...(mail.bcc ?? [])].map(envelopeAddress);
-  const from = envelopeAddress(mail.from.address);
-  for (const address of [from, ...recipients]) {
-    if (!/^[^\s<>@]+@[^\s<>@]+$/.test(address)) throw new Error(`Invalid email address: ${address}`);
-  }
+  const { from, recipients } = checkedAddresses(mail);
   const messageId = createMessageId(from);
   const data = buildMimeMessage({
     from: mail.from,

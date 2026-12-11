@@ -25,6 +25,7 @@ interface SmtpForm {
   security: SmtpSecurity;
   username: string;
   password: string;
+  apiKey: string;
 }
 
 function formFrom(settings: SendingSettings | undefined): SmtpForm {
@@ -34,6 +35,7 @@ function formFrom(settings: SendingSettings | undefined): SmtpForm {
     security: settings?.smtp.security ?? "starttls",
     username: settings?.smtp.username ?? "",
     password: "",
+    apiKey: "",
   };
 }
 
@@ -88,6 +90,9 @@ function SendingSetting() {
     if (!testFrom && mailboxes.data?.length) setTestFrom(String(mailboxes.data[0].id));
   }, [mailboxes.data, testFrom]);
 
+  const relayInput = () =>
+    method === "smtp2go" ? { method: "smtp2go" as const, api_key: form.apiKey } : smtpInput();
+
   const smtpInput = () => ({
     method: "smtp" as const,
     host: form.host,
@@ -99,7 +104,7 @@ function SendingSetting() {
 
   const save = useMutation({
     mutationFn: updateSendingSettings,
-    onSuccess: () => setForm((current) => ({ ...current, password: "" })),
+    onSuccess: () => setForm((current) => ({ ...current, password: "", apiKey: "" })),
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["settings", "sending"] }),
   });
   const test = useMutation({ mutationFn: testSmtpRelay });
@@ -120,16 +125,19 @@ function SendingSetting() {
 
   const onSave = (event: FormEvent) => {
     event.preventDefault();
-    save.mutate(smtpInput());
+    save.mutate(relayInput());
   };
 
   const loading = settings.isLoading || settings.isError;
   const passwordSet = settings.data?.smtp.password_set ?? false;
-  const smtpSaved = savedMethod === "smtp";
-  const dirty =
-    !smtpSaved ||
-    form.password !== "" ||
-    JSON.stringify({ ...formFrom(settings.data), password: "" }) !== JSON.stringify({ ...form, password: "" });
+  const apiKeySet = settings.data?.smtp2go.api_key_set ?? false;
+  const relaySaved = savedMethod === method;
+  const dirty = method === "smtp2go"
+    ? !relaySaved || form.apiKey !== ""
+    : !relaySaved ||
+      form.password !== "" ||
+      JSON.stringify({ ...formFrom(settings.data), password: "", apiKey: "" }) !==
+        JSON.stringify({ ...form, password: "", apiKey: "" });
 
   return (
     <SettingsBlock
@@ -154,6 +162,11 @@ function SendingSetting() {
                   : "The default. Sent by Cloudflare from your onboarded domains.",
               },
               {
+                value: "smtp2go",
+                label: "SMTP2GO API key",
+                hint: "Send through SMTP2GO over HTTPS with an API key. No SMTP connection needed.",
+              },
+              {
                 value: "smtp",
                 label: "SMTP relay",
                 hint: "Send through your own provider, such as Postmark, Mailgun, SES or Microsoft 365.",
@@ -167,8 +180,30 @@ function SendingSetting() {
           )}
         </div>
 
-        {method === "smtp" && (
+        {method !== "cloudflare" && (
           <form className="space-y-4 border-t px-4 py-4 sm:px-5" onSubmit={onSave}>
+            {method === "smtp2go" ? (
+              <>
+                <Field id="smtp2go-api-key" label="API key">
+                  <Input
+                    id="smtp2go-api-key"
+                    type="password"
+                    value={form.apiKey}
+                    onChange={(event) => update({ apiKey: event.target.value })}
+                    placeholder={apiKeySet ? "Saved. Type to replace it." : "api-..."}
+                    autoComplete="off"
+                    spellCheck={false}
+                    disabled={loading}
+                  />
+                </Field>
+                <p className="text-xs leading-5 text-muted-foreground">
+                  Create a key in SMTP2GO under Sending &gt; API Keys with permission to send email.
+                  Mail is sent from each inbox&rsquo;s own address, so verify those domains in SMTP2GO.
+                  The key is stored on your server and never shown again.
+                </p>
+              </>
+            ) : (
+            <>
             <div className="grid grid-cols-2 gap-4 sm:grid-cols-[minmax(0,1fr)_9rem_7rem]">
               <Field id="smtp-host" label="Host" className="col-span-2 sm:col-span-1">
                 <Input
@@ -241,24 +276,34 @@ function SendingSetting() {
               is sent from each inbox&rsquo;s own address, so your relay must allow those domains.
               The password is stored on your server and never shown again.
             </p>
+            </>
+            )}
             <div className="flex flex-wrap items-center gap-2">
               <Button type="submit" size="sm" disabled={loading || save.isPending || !dirty}>
-                {save.isPending ? "Saving…" : smtpSaved ? "Save changes" : "Save and use SMTP"}
+                {save.isPending
+                  ? "Saving…"
+                  : relaySaved
+                    ? "Save changes"
+                    : method === "smtp2go" ? "Save and use SMTP2GO" : "Save and use SMTP"}
               </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={loading || test.isPending}
-                onClick={() => test.mutate(smtpInput())}
-              >
-                {test.isPending && !test.variables?.to ? "Checking…" : "Check sign-in"}
-              </Button>
+              {method === "smtp" && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={loading || test.isPending}
+                  onClick={() => test.mutate(smtpInput())}
+                >
+                  {test.isPending && !test.variables?.to ? "Checking…" : "Check sign-in"}
+                </Button>
+              )}
               <span className="text-xs" aria-live="polite">
                 {save.isError ? (
                   <span className="text-destructive">{errorText(save.error, "Couldn’t save")}</span>
                 ) : save.isSuccess ? (
-                  <span className="text-muted-foreground">Saved. Mail now goes through {form.host}.</span>
+                  <span className="text-muted-foreground">
+                    Saved. Mail now goes through {method === "smtp2go" ? "SMTP2GO" : form.host}.
+                  </span>
                 ) : null}
               </span>
             </div>
@@ -298,7 +343,7 @@ function SendingSetting() {
                   variant="outline"
                   className="h-9 shrink-0"
                   disabled={loading || test.isPending || !testTo.trim() || !testFrom}
-                  onClick={() => test.mutate({ ...smtpInput(), to: testTo.trim(), from_mailbox_id: Number(testFrom) })}
+                  onClick={() => test.mutate({ ...relayInput(), to: testTo.trim(), from_mailbox_id: Number(testFrom) })}
                 >
                   {test.isPending && test.variables?.to ? "Sending…" : "Send test"}
                 </Button>

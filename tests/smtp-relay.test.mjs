@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { buildMimeMessage, encodeHeaderText, quotedPrintable } from "../src/worker/email/mime.ts";
 import { dotStuff, smtpSend } from "../src/worker/email/smtp.ts";
 import { sendEmail, loadSmtpRelay } from "../src/worker/email/send.ts";
+import { smtp2goPayload, smtp2goSend } from "../src/worker/email/smtp2go.ts";
 import { validateSmtpFields } from "../src/shared/sending.ts";
 
 /**
@@ -276,4 +277,99 @@ test("a failure after STARTTLS is reported as a TLS problem", async () => {
     };
   };
   await assert.rejects(smtpSend(connect, config), /Starting TLS with smtp\.relay\.test:587 failed: Stream was cancelled\. Try TLS on port 465/);
+});
+
+test("a connection that fails before the greeting is retried once", async () => {
+  const server = fakeServer();
+  let calls = 0;
+  const flaky = (address, options) => {
+    calls += 1;
+    if (calls === 1) {
+      return {
+        opened: Promise.reject(new Error("Stream was cancelled.")),
+        readable: new ReadableStream(),
+        writable: new WritableStream(),
+        startTls() {},
+        async close() {},
+      };
+    }
+    return server.connect(address, options);
+  };
+  await smtpSend(flaky, { ...config, port: 465, security: "tls" });
+  assert.equal(calls, 2);
+  assert.ok(server.log.commands.some((line) => line.startsWith("AUTH PLAIN")));
+});
+
+test("a connection that keeps failing names the step and the setting to check", async () => {
+  let calls = 0;
+  const down = () => {
+    calls += 1;
+    return {
+      opened: Promise.reject(new Error("Stream was cancelled.")),
+      readable: new ReadableStream(),
+      writable: new WritableStream(),
+      startTls() {},
+      async close() {},
+    };
+  };
+  await assert.rejects(
+    smtpSend(down, { ...config, port: 465, security: "tls" }),
+    /Couldn't open a TLS connection to smtp\.relay\.test:465: Stream was cancelled\. Check the host/,
+  );
+  assert.equal(calls, 2);
+});
+
+test("sendEmail goes through the SMTP2GO API when Settings choose an API key", async (t) => {
+  const { db, DB } = settingsDb(t);
+  db.exec(`UPDATE global_settings SET send_method = 'smtp', smtp_transport = 'smtp2go_api',
+    smtp2go_api_key = 'api-KEY123' WHERE id = 1`);
+  assert.equal(await loadSmtpRelay({ DB }), null);
+  let request = null;
+  const SMTP2GO_FETCH = async (url, init) => {
+    request = { url, init, body: JSON.parse(init.body) };
+    return new Response(JSON.stringify({ data: { succeeded: 1, failed: 0, failures: [], email_id: "x" } }));
+  };
+  const EMAIL = { async send() { throw new Error("Cloudflare should not be used"); } };
+  const result = await sendEmail({ DB, EMAIL, SMTP2GO_FETCH }, {
+    from: { address: "help@acme.com", name: "Acme Support" },
+    to: ["jane@customer.org"],
+    bcc: ["audit@acme.com"],
+    subject: "Re: Order",
+    text: "Hello",
+    html: '<p>Hi <img src="cid:logo@acme"></p>',
+    attachments: [
+      { content: new Uint8Array([1, 2, 3]), filename: "logo.png", type: "image/png", disposition: "inline", contentId: "logo@acme" },
+      { content: "a,b", filename: "r.csv", type: "text/csv", disposition: "attachment" },
+    ],
+    inReplyTo: "<prev@customer.org>",
+  });
+  assert.equal(request.url, "https://api.smtp2go.com/v3/email/send");
+  assert.equal(request.init.headers["X-Smtp2go-Api-Key"], "api-KEY123");
+  assert.equal(request.body.api_key, undefined);
+  assert.equal(request.body.sender, "Acme Support <help@acme.com>");
+  assert.deepEqual(request.body.bcc, ["audit@acme.com"]);
+  assert.deepEqual(request.body.inlines, [{ filename: "logo@acme", fileblob: "AQID", mimetype: "image/png" }]);
+  assert.deepEqual(request.body.attachments, [{ filename: "r.csv", fileblob: "YSxi", mimetype: "text/csv" }]);
+  const headers = Object.fromEntries(request.body.custom_headers.map((item) => [item.header, item.value]));
+  assert.equal(headers["Message-ID"], result.messageId);
+  assert.equal(headers["In-Reply-To"], "<prev@customer.org>");
+});
+
+test("SMTP2GO errors are reported", async () => {
+  const message = { from: { address: "a@acme.com" }, to: ["b@c.org"], subject: "s", text: "t", headers: {} };
+  await assert.rejects(
+    smtp2goSend("k", message, async () => new Response("{}", { status: 401 })),
+    /rejected the API key/,
+  );
+  await assert.rejects(
+    smtp2goSend("k", message, async () =>
+      new Response(JSON.stringify({ data: { error: "Sender not verified", error_code: "E_ApiResponseCodes.NON_VALIDATED_SENDER" } }), { status: 400 })),
+    /Sender not verified \(E_ApiResponseCodes\.NON_VALIDATED_SENDER\)/,
+  );
+  await assert.rejects(
+    smtp2goSend("k", message, async () =>
+      new Response(JSON.stringify({ data: { succeeded: 0, failed: 1, failures: ["b@c.org"] } }))),
+    /didn't send the email: b@c\.org/,
+  );
+  assert.equal(smtp2goPayload(message).html_body, undefined);
 });
