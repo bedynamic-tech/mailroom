@@ -70,6 +70,7 @@ sendingApi.get("/", async (c) => {
     api: {
       provider: isApiProvider(row?.relay_provider) ? row.relay_provider : "smtp2go",
       api_key_set: Boolean(row?.relay_api_key),
+      key_hint: row?.relay_api_key && row.relay_api_key.length >= 12 ? row.relay_api_key.slice(-4) : null,
       domain: row?.relay_api_domain ?? "",
       region: row?.relay_api_region === "eu" ? "eu" : "us",
     },
@@ -122,15 +123,23 @@ async function resolveRelay(db: D1Database, body: Partial<SendingSettingsInput> 
   return "error" in config ? config : { kind: "smtp", config };
 }
 
+const CLEAR_SMTP =
+  "smtp_host = NULL, smtp_port = NULL, smtp_security = NULL, smtp_username = NULL, smtp_password = NULL";
+const CLEAR_API =
+  "relay_provider = NULL, relay_api_key = NULL, relay_api_domain = NULL, relay_api_region = NULL";
+// Columns from migration 0040 that are no longer read.
+const CLEAR_LEGACY = "smtp_transport = 'smtp', smtp2go_api_key = NULL";
+
 sendingApi.put("/", async (c) => {
   const body = await c.req.json<Partial<SendingSettingsInput>>().catch(() => null);
   if (!isSendMethod(body?.method)) return c.json({ error: "Choose Cloudflare Email Sending or SMTP relay" }, 400);
 
   if (body.method === "cloudflare") {
-    // Keep the relay details so switching back needs no retyping.
+    // Saving a new option clears the previous relay configuration and its secrets.
     await c.env.DB.prepare(
       `UPDATE global_settings
-       SET send_method = 'cloudflare', updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+       SET send_method = 'cloudflare', relay_auth = 'login', ${CLEAR_SMTP}, ${CLEAR_API}, ${CLEAR_LEGACY},
+           updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
        WHERE id = 1`,
     ).run();
     return c.json({ ok: true });
@@ -142,7 +151,7 @@ sendingApi.put("/", async (c) => {
     await c.env.DB.prepare(
       `UPDATE global_settings
        SET send_method = 'smtp', relay_auth = 'api_key', relay_provider = ?, relay_api_key = ?,
-           relay_api_domain = ?, relay_api_region = ?,
+           relay_api_domain = ?, relay_api_region = ?, ${CLEAR_SMTP}, ${CLEAR_LEGACY},
            updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
        WHERE id = 1`,
     )
@@ -154,7 +163,7 @@ sendingApi.put("/", async (c) => {
   await c.env.DB.prepare(
     `UPDATE global_settings
      SET send_method = 'smtp', relay_auth = 'login', smtp_host = ?, smtp_port = ?, smtp_security = ?,
-         smtp_username = ?, smtp_password = ?,
+         smtp_username = ?, smtp_password = ?, ${CLEAR_API}, ${CLEAR_LEGACY},
          updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
      WHERE id = 1`,
   )

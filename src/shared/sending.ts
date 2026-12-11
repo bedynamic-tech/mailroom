@@ -31,6 +31,8 @@ export interface SendingSettings {
     provider: ApiProvider;
     /** Whether a key is saved for this provider. The key itself is never sent to the browser. */
     api_key_set: boolean;
+    /** The last four characters of the saved key, so the person can tell which key it is. */
+    key_hint: string | null;
     domain: string;
     region: MailgunRegion;
   };

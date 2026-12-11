@@ -240,14 +240,22 @@ function SendingSetting() {
                     </Select>
                   </Field>
                   <Field id="relay-api-key" label={provider.keyLabel}>
+                    {/* A text field, masked with CSS, so password managers don't fill a saved login password in. */}
                     <Input
                       id="relay-api-key"
-                      type="password"
+                      type="text"
                       value={form.apiKey}
                       onChange={(event) => update({ apiKey: event.target.value })}
-                      placeholder={apiKeySet ? "Saved. Type to replace it." : ""}
+                      placeholder={apiKeySet ? `Saved key ending in ${settings.data?.api.key_hint ?? "..."}. Type to replace it.` : ""}
                       autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
                       spellCheck={false}
+                      data-1p-ignore=""
+                      data-lpignore="true"
+                      data-bwignore=""
+                      data-form-type="other"
+                      className="[-webkit-text-security:disc]"
                       disabled={loading}
                     />
                   </Field>
@@ -353,6 +361,9 @@ function SendingSetting() {
                       onChange={(event) => update({ password: event.target.value })}
                       placeholder={passwordSet ? "Saved. Type to replace it." : ""}
                       autoComplete="new-password"
+                      data-1p-ignore=""
+                      data-lpignore="true"
+                      data-bwignore=""
                       disabled={loading}
                     />
                   </Field>
