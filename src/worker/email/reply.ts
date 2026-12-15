@@ -77,8 +77,12 @@ export async function sendReplyAttempt(
   const existing = await getAttempt(env, intent.attemptId);
   if (existing) {
     existingResult(existing, intent, attachments);
-    if (existing.status === "sent" || existing.status === "failed") {
-      return existingResult(existing, intent, attachments);
+    if (existing.status === "sent") return existingResult(existing, intent, attachments);
+    if (existing.status === "failed") {
+      // Same attempt id and content: report the earlier failure without resending,
+      // and say so, since the error may predate a settings change or deploy.
+      const result = existingResult(existing, intent, attachments);
+      return { ...result, error: earlierFailure(existing.error) };
     }
     if (existing.status === "sending" && !existing.message_id) {
       return existingResult(existing, intent, attachments);
@@ -507,4 +511,9 @@ export class ReplyIntentError extends Error {
     super(message);
     this.status = status;
   }
+}
+
+/** The stored error of a failed attempt that was submitted again unchanged. */
+function earlierFailure(error: string | null | undefined): string {
+  return `This send already failed and was not tried again: ${(error ?? "unknown error").replace(/[.\s]+$/, "")}. Choose New attempt to send it with the current settings.`;
 }
