@@ -338,9 +338,32 @@ test("sendEmail goes through the SMTP2GO API when Settings choose an API key", a
   assert.deepEqual(request.body.bcc, ["audit@acme.com"]);
   assert.deepEqual(request.body.inlines, [{ filename: "logo@acme", fileblob: "AQID", mimetype: "image/png" }]);
   assert.deepEqual(request.body.attachments, [{ filename: "r.csv", fileblob: "YSxi", mimetype: "text/csv" }]);
+  // With Bcc, the JSON endpoint carries only standard threading headers.
   const headers = Object.fromEntries(request.body.custom_headers.map((item) => [item.header, item.value]));
-  assert.equal(headers["Message-ID"], result.messageId);
+  assert.deepEqual(Object.keys(headers).sort(), ["In-Reply-To", "Reply-To"]);
   assert.equal(headers["In-Reply-To"], "<prev@customer.org>");
+  assert.match(result.messageId, /@acme\.com>$/);
+});
+
+test("SMTP2GO without Bcc sends Mailroom's exact MIME message", async () => {
+  const { url, init } = buildApiRequest({ provider: "smtp2go", apiKey: "k" }, { ...apiMessage, bcc: undefined });
+  assert.equal(url, "https://api.smtp2go.com/v3/email/mime");
+  assert.equal(init.headers["X-Smtp2go-Api-Key"], "k");
+  const body = JSON.parse(init.body);
+  assert.deepEqual(Object.keys(body), ["mime_email"]);
+  const mime = Buffer.from(body.mime_email, "base64").toString();
+  assert.match(mime, /\r\nMessage-ID: <id@acme\.com>\r\n/);
+  assert.match(mime, /\r\nIn-Reply-To: <prev@customer\.org>\r\n/);
+  assert.match(mime, /Content-ID: <logo@acme>/);
+});
+
+test("a rejected SMTP2GO JSON request names the fields it sent, never values", async () => {
+  const fetcher = async () => new Response(JSON.stringify({ data: { error: "An error occurred processing the json data" } }), { status: 400 });
+  await assert.rejects(sendViaApi({ provider: "smtp2go", apiKey: "secret-key" }, apiMessage, fetcher), (error) => {
+    assert.match(error.message, /sent email\/send with sender, to, cc, bcc, subject, text_body, html_body, custom_headers, attachments, inlines; headers Reply-To, In-Reply-To/);
+    assert.doesNotMatch(error.message, /secret-key|jane@customer/);
+    return true;
+  });
 });
 
 test("migration 0041 carries an SMTP2GO key saved by 0040 over", (t) => {
