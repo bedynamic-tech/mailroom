@@ -68,6 +68,25 @@ const isInline = (item: OutgoingAttachment) => item.disposition === "inline" && 
 const bare = (entries: string[] | undefined) => (entries ?? []).map(envelopeAddress);
 const mimeType = (item: OutgoingAttachment) => item.type || "application/octet-stream";
 
+function pick(headers: Record<string, string>, names: string[]): Record<string, string> {
+  return Object.fromEntries(Object.entries(headers).filter(([name, value]) => names.includes(name) && value));
+}
+
+/** Field and header names of a JSON request, never values, to explain a rejected request. */
+function describeRequest(request: ApiRequest): string {
+  if (typeof request.init.body !== "string") return "";
+  try {
+    const body = JSON.parse(request.init.body) as Record<string, unknown>;
+    const fields = Object.keys(body).filter((key) => key !== "api_key");
+    const headers = Array.isArray(body.custom_headers)
+      ? (body.custom_headers as { header?: string }[]).map((item) => item.header).filter(Boolean)
+      : [];
+    return ` (sent ${request.url.split("/").slice(-2).join("/")} with ${fields.join(", ")}${headers.length ? `; headers ${headers.join(", ")}` : ""})`;
+  } catch {
+    return "";
+  }
+}
+
 function allHeaders(message: ApiMessage): Record<string, string> {
   return { "Message-ID": message.messageId, ...message.headers };
 }
@@ -89,20 +108,43 @@ export function buildApiRequest(config: RelayApiConfig, message: ApiMessage): Ap
   const sender = formatMailbox(message.from.address, message.from.name);
 
   switch (config.provider) {
-    case "smtp2go":
-      // https://developers.smtp2go.com/docs/send-an-email
+    case "smtp2go": {
+      if (!message.bcc?.length) {
+        // https://developers.smtp2go.com/reference/send-mime-email
+        // The MIME endpoint takes the exact message Mailroom builds (Message-ID,
+        // threading headers, inline images), with no JSON fields to get wrong.
+        const mime = buildMimeMessage({
+          from: message.from,
+          to: message.to,
+          cc: message.cc,
+          subject: message.subject,
+          text: message.text,
+          html: message.html,
+          attachments: message.attachments,
+          replyTo: message.replyTo,
+          messageId: message.messageId,
+          headers: message.headers,
+        });
+        return json("https://api.smtp2go.com/v3/email/mime", { "X-Smtp2go-Api-Key": config.apiKey }, {
+          mime_email: btoa(mime),
+        });
+      }
+      // Bcc needs envelope recipients the MIME endpoint can't take, so use the JSON
+      // endpoint with only standard threading headers.
+      // https://developers.smtp2go.com/reference/send-standard-email
+      const threading = Object.entries({
+        ...(message.replyTo ? { "Reply-To": message.replyTo } : {}),
+        ...pick(message.headers, ["In-Reply-To", "References", "Auto-Submitted"]),
+      });
       return json("https://api.smtp2go.com/v3/email/send", { "X-Smtp2go-Api-Key": config.apiKey }, {
         sender,
         to: message.to,
         ...(message.cc?.length ? { cc: message.cc } : {}),
-        ...(message.bcc?.length ? { bcc: message.bcc } : {}),
+        bcc: message.bcc,
         subject: message.subject,
-        text_body: message.text,
+        ...(message.text ? { text_body: message.text } : {}),
         ...(message.html !== undefined ? { html_body: message.html } : {}),
-        custom_headers: Object.entries({
-          ...allHeaders(message),
-          ...(message.replyTo ? { "Reply-To": message.replyTo } : {}),
-        }).map(([header, value]) => ({ header, value })),
+        ...(threading.length ? { custom_headers: threading.map(([header, value]) => ({ header, value })) } : {}),
         ...(attached.length
           ? { attachments: attached.map((item) => ({ filename: item.filename, fileblob: base64(item.content), mimetype: mimeType(item) })) }
           : {}),
@@ -111,6 +153,7 @@ export function buildApiRequest(config: RelayApiConfig, message: ApiMessage): Ap
           ? { inlines: inline.map((item) => ({ filename: cid(item), fileblob: base64(item.content), mimetype: mimeType(item) })) }
           : {}),
       });
+    }
 
     case "postmark":
       // https://postmarkapp.com/developer/api/email-api
@@ -278,13 +321,14 @@ export async function sendViaApi(config: RelayApiConfig, message: ApiMessage, fe
     throw new Error(`${name} rejected the API key${detail ? `: ${detail}` : ""}. Check it in Settings > Sending.`);
   }
   if (!response.ok) {
-    throw new Error(`${name} didn't send the email: ${detail ?? `HTTP ${response.status}`}`);
+    console.error("Relay API rejected a send", { provider: config.provider, status: response.status, request: describeRequest(request) });
+    throw new Error(`${name} didn't send the email: ${detail ?? `HTTP ${response.status}`}${describeRequest(request)}`);
   }
   // Some vendors answer 200 while reporting a problem in the body.
   const data = (body as { data?: { failed?: number; failures?: unknown[]; error?: string } } | null)?.data;
   if (config.provider === "smtp2go" && (data?.error || (data?.failed ?? 0) > 0)) {
     const failures = (data?.failures ?? []).map((item) => (typeof item === "string" ? item : JSON.stringify(item)));
-    throw new Error(`${name} didn't send the email${data?.error ? `: ${data.error}` : failures.length ? `: ${failures.join("; ").slice(0, 300)}` : ""}`);
+    throw new Error(`${name} didn't send the email${data?.error ? `: ${data.error}` : failures.length ? `: ${failures.join("; ").slice(0, 300)}` : ""}${describeRequest(request)}`);
   }
   const code = (body as { ErrorCode?: number } | null)?.ErrorCode;
   if (config.provider === "postmark" && typeof code === "number" && code !== 0) {

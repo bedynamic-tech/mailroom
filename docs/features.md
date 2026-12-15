@@ -129,7 +129,8 @@ A detailed tour of everything Mailroom + does. For a quick overview, see the [RE
   EU). Only the fields for the chosen mode are shown. API sends go over HTTPS,
   so no SMTP connection is needed. Replies, Bcc, attachments and inline images
   all go through the API (Brevo has no inline images, so those arrive as
-  attachments). Mailgun is sent the exact message Mailroom builds; the others
+  attachments). Mailgun, and SMTP2GO when there is no Bcc, are sent the exact message
+  Mailroom builds; the others
   get Mailroom's Message-ID as a header, and replies also thread by
   References and subject. **Send test** checks the key. Keys, like the SMTP
   password, are never sent back to the browser (Settings show the last four
